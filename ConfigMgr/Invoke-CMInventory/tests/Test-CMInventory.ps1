@@ -13,6 +13,7 @@ $commandMarker = 'CM_TEST_COMMAND_LINE_4721'
 $rawMarker = 'CM_TEST_RAW_SCRIPT_6382'
 $xmlMarker = 'CM_TEST_XML_CREDENTIAL_0362'
 $firstProgramName = 'Test program 01 <QA & Pilot>'
+$largeInventoryCount = 24
 $drive = [pscustomobject]@{
     Name = 'P01'
     Root = 'site-server.invalid'
@@ -25,6 +26,11 @@ $testState = @{
     RestorePath = $null
     DeviceFailure = $false
     DeviceQueries = 0
+    LargeInventory = $false
+    DeviceRowsProduced = 0
+    ProgramRowsProduced = 0
+    ClientSettingRowsProduced = 0
+    ClientSettingLookups = 0
     DriveChanges = 0
     QueryLimitChanges = 0
     SessionsRemoved = 0
@@ -43,7 +49,7 @@ function Get-Command {
     foreach ($commandName in $Name) {
         if ($commandName -in 'Get-CMProgram', 'Get-CMScript', 'Get-CMDevice', 'Get-CMConnectionManager',
             'Get-CMWindowsFirewallPolicy', 'Get-CMCollection', 'Get-CMMaintenanceWindow', 'Get-CMDeployment',
-            'Get-CMConfigurationItem', 'Get-CMConfigurationItemXMLDefinition', 'Get-CMConfigurationPolicy') {
+            'Get-CMConfigurationItem', 'Get-CMConfigurationItemXMLDefinition', 'Get-CMConfigurationPolicy', 'Get-CMClientSetting') {
             Microsoft.PowerShell.Core\Get-Command -Name $commandName -CommandType Function -ErrorAction Stop
         }
     }
@@ -161,13 +167,22 @@ function Get-CMDevice {
     param([switch]$Fast)
     $testState.DeviceQueries++
     if ($testState.DeviceFailure) { throw [UnauthorizedAccessException]::new('Synthetic device query failure') }
+    if ($testState.LargeInventory) {
+        foreach ($number in 1..$largeInventoryCount) {
+            $testState.DeviceRowsProduced++
+            [pscustomobject]@{ ResourceID = 100 + $number; Name = "Sample endpoint $number"; IsClient = $true; DeviceOS = 'Windows'; ClientVersion = '5.0' }
+        }
+        return
+    }
     [pscustomobject]@{ ResourceID = 101; Name = 'Test endpoint'; IsClient = $true; DeviceOS = 'Windows'; ClientVersion = '5.0' }
     [pscustomobject]@{ ResourceID = 102; Name = 'Second endpoint'; IsClient = $true; DeviceOS = 'Windows'; ClientVersion = '5.0' }
     [pscustomobject]@{ ResourceID = 103; Name = 'Third endpoint'; IsClient = $true; DeviceOS = 'Windows'; ClientVersion = '5.0' }
 }
 
 function Get-CMProgram {
-    foreach ($number in 1..10) {
+    $count = if ($testState.LargeInventory) { $largeInventoryCount } else { 10 }
+    foreach ($number in 1..$count) {
+        if ($testState.LargeInventory) { $testState.ProgramRowsProduced++ }
         [pscustomobject]@{
             PackageName = 'Test package'
             PackageID = 'P0100001'
@@ -175,6 +190,22 @@ function Get-CMProgram {
             CommandLine = if ($number -eq 1) { 'net.exe localgroup Administrators ' + $commandMarker } else { 'install.exe /quiet' }
             Duration = 15
         }
+    }
+}
+
+function Get-CMClientSetting {
+    [CmdletBinding()]
+    param([int]$Id, [DayOfWeek]$Setting)
+    if (-not $testState.LargeInventory) { return }
+    if ($PSBoundParameters.ContainsKey('Setting')) {
+        $testState.ClientSettingLookups++
+        # Empty queries must consume part of the detail lookup budget too.
+        if ([int]$Setting % 2 -eq 1) { @{ OptionA = 'Enabled'; OptionB = 'Disabled' } }
+        return
+    }
+    foreach ($number in 1..$largeInventoryCount) {
+        $testState.ClientSettingRowsProduced++
+        [pscustomobject]@{ SettingsID = $number; Name = "Sample setting $number"; Priority = $number; Type = 1 }
     }
 }
 
@@ -257,12 +288,12 @@ function Get-CMConfigurationPolicy {
 }
 
 function Invoke-TestInventory {
-    param([string]$Tag = 'Fixture', [switch]$IncludeSensitiveData, [switch]$NoZip, [switch]$IncludeDetails, [switch]$SkipDeviceList)
+    param([string]$Tag = 'Fixture', [switch]$IncludeSensitiveData, [switch]$NoZip, [switch]$IncludeDetails, [switch]$SkipDeviceList, [switch]$QuickTest)
     $output = Join-Path $work 'inventory'
     $before = @(Get-ChildItem -LiteralPath $output -Directory -ErrorAction SilentlyContinue | Select-Object -ExpandProperty FullName)
     & $subject -SiteCode $drive.Name -OutputPath '.\inventory' -CustomerTag $Tag `
         -SkipDetails:(-not $IncludeDetails) -IncludeSensitiveData:$IncludeSensitiveData -NoZip:$NoZip `
-        -SkipDeviceList:$SkipDeviceList -ExploitGuardPolicyName 'Enterprise protection' 6>$null
+        -SkipDeviceList:$SkipDeviceList -QuickTest:$QuickTest -ExploitGuardPolicyName 'Enterprise protection' 6>$null
     Assert (-not $testState.AtSiteDrive) 'The original location must be restored.'
     $after = @(Get-ChildItem -LiteralPath $output -Directory | Where-Object FullName -NotIn $before)
     Assert ($after.Count -eq 1) 'Each invocation must create a unique directory beneath the relative output path.'
@@ -322,9 +353,19 @@ try {
     Assert (Test-Path -LiteralPath $safeZip -PathType Leaf) 'The default inventory archive is missing.'
     $initialZipHash = (Get-FileHash -LiteralPath $safeZip).Hash
 
+    $testState.LargeInventory = $true
     $detailedRun = Invoke-TestInventory -IncludeSensitiveData -IncludeDetails
     $detailedPrograms = @(Import-Csv -LiteralPath (Join-Path $detailedRun '08_Programs.csv') -Delimiter ';')
     Assert ($detailedPrograms[0].CommandLine -like "*$commandMarker*") 'The opted-in program command line was not exported.'
+    Assert ($detailedPrograms.Count -eq $largeInventoryCount -and $testState.ProgramRowsProduced -eq $largeInventoryCount -and
+        $testState.DeviceRowsProduced -eq $largeInventoryCount -and $testState.ClientSettingRowsProduced -eq $largeInventoryCount -and
+        $testState.ClientSettingLookups -eq ($largeInventoryCount * 7)) 'Full inventory must retain all rows and perform all detail lookups.'
+    foreach ($csv in '03_Devices.csv', '04_ClientSettings.csv', '04_ClientSettingValues.csv') {
+        $fullRows = @(Import-Csv -LiteralPath (Join-Path $detailedRun $csv) -Delimiter ';')
+        Assert ($fullRows.Count -gt 20) "Full inventory must retain more than 20 rows in $csv."
+    }
+    $fullSummary = Import-Csv -LiteralPath (Join-Path $detailedRun '00_Summary.csv') -Delimiter ';'
+    Assert (-not ($fullSummary | Where-Object { $_.SampleLimit })) 'The full run must not report a sample limit.'
     $rawFiles = Get-ChildItem -LiteralPath (Join-Path $detailedRun 'Raw\Scripts') -Filter '*.ps1' -File
     Assert ($rawFiles | Select-String -Pattern $rawMarker -SimpleMatch) 'The opted-in script body was not exported.'
     $rawXml = Get-ChildItem -LiteralPath (Join-Path $detailedRun 'Raw\Xml') -Filter 'Firewall_*.xml' -File
@@ -337,6 +378,30 @@ try {
     }
     Assert (Test-Path -LiteralPath ($detailedRun + '.zip') -PathType Leaf) 'The opted-in inventory archive is missing.'
     Assert ((Get-FileHash -LiteralPath $safeZip).Hash -eq $initialZipHash) 'A second run at the same time changed the first archive.'
+
+    $testState.DeviceRowsProduced = 0
+    $testState.ProgramRowsProduced = 0
+    $testState.ClientSettingRowsProduced = 0
+    $testState.ClientSettingLookups = 0
+    $quickRun = Invoke-TestInventory -Tag 'Sample' -QuickTest -IncludeDetails -IncludeSensitiveData -NoZip
+    $testState.LargeInventory = $false
+    Assert ($testState.DeviceRowsProduced -eq 20 -and $testState.ProgramRowsProduced -eq 20 -and
+        $testState.ClientSettingRowsProduced -eq 20) 'QuickTest must stop the streaming mocks at 20 rows before buffering or exporting.'
+    Assert ($testState.ClientSettingLookups -gt 0 -and $testState.ClientSettingLookups -le 20) 'QuickTest must cap detail lookups even when some calls return no rows.'
+    $quickSettings = @(Import-Csv -LiteralPath (Join-Path $quickRun '04_ClientSettingValues.csv') -Delimiter ';')
+    Assert ($quickSettings.Count -gt 0) 'QuickTest must retain client settings from successful detail lookups.'
+    foreach ($csv in '03_Devices.csv', '04_ClientSettings.csv', '08_Programs.csv') {
+        $quickRows = @(Import-Csv -LiteralPath (Join-Path $quickRun $csv) -Delimiter ';')
+        Assert ($quickRows.Count -eq 20) "QuickTest must retain exactly 20 sample rows in $csv."
+    }
+    foreach ($file in (Get-ChildItem -LiteralPath $quickRun -Filter '*.csv' -File | Where-Object Name -ne '00_Summary.csv')) {
+        $quickRows = @(Import-Csv -LiteralPath $file.FullName -Delimiter ';')
+        Assert ($quickRows.Count -le 20) "QuickTest must cap section CSV $($file.Name) at 20 rows."
+    }
+    $quickSummary = @(Import-Csv -LiteralPath (Join-Path $quickRun '00_Summary.csv') -Delimiter ';')
+    Assert ($quickSummary.Count -gt 20 -and -not ($quickSummary | Where-Object { $_.SampleLimit -ne '20' })) 'QuickTest must label all summary rows without capping the section list.'
+    $quickHtml = Get-Content -LiteralPath (Join-Path $quickRun '00_Summary.html') -Raw
+    Assert ((Split-Path -Path $quickRun -Leaf) -match 'Quick[ -]?Test' -and $quickHtml -match 'Quick[ -]?Test') 'QuickTest must be clear in the run folder name and HTML.'
 
     $aggregateRun = Invoke-TestInventory -Tag 'Aggregate' -SkipDeviceList -IncludeSensitiveData -NoZip
     foreach ($csv in '03_Devices.csv', '13_BitLockerVolumeStatus.csv', '14_CoManagementDeviceState.csv', '17_LocalAdminData_SMS_G_System_LocalGroupMember.csv') {
@@ -374,13 +439,13 @@ try {
     }
     Assert $siteRejected 'An existing drive that reports a different site must be rejected.'
     Assert (-not $testState.AtSiteDrive) 'A site mismatch must restore the original location.'
-    Assert ($testState.DeviceQueries -eq 4) 'A provider or site mismatch must stop before any inventory queries.'
+    Assert ($testState.DeviceQueries -eq 5) 'A provider or site mismatch must stop before any inventory queries.'
     Assert ($testState.DriveChanges -eq 0) 'The script changed an existing CMSite drive.'
     Assert ($testState.QueryLimitChanges -eq 0) 'The script changed the ConfigMgr query limit.'
-    Assert ($testState.CimComputers.Count -eq 4 -and @($testState.CimComputers | Where-Object { $_ -ne $testState.Provider }).Count -eq 0) 'CIM must use only the verified provider.'
+    Assert ($testState.CimComputers.Count -eq 5 -and @($testState.CimComputers | Where-Object { $_ -ne $testState.Provider }).Count -eq 0) 'CIM must use only the verified provider.'
     Assert ($testState.CimNamespaces.Count -gt 0 -and @($testState.CimNamespaces | Where-Object { $_ -ne 'root\SMS\site_P01' }).Count -eq 0) 'CIM queries must use only the selected site namespace.'
-    Assert ($testState.SessionsRemoved -eq 4) 'The script must remove each synthetic CIM session it opened.'
-    Write-Output 'PASS: CM inventory HTML, CI settings, Exploit Guard, device output controls, redaction, rerun isolation and provider validation.'
+    Assert ($testState.SessionsRemoved -eq 5) 'The script must remove each synthetic CIM session it opened.'
+    Write-Output 'PASS: CM inventory QuickTest, HTML, CI settings, Exploit Guard, device output controls, redaction, rerun isolation and provider validation.'
 } finally {
     Microsoft.PowerShell.Management\Set-Location -LiteralPath $originalLocation.Path
     $resolvedTemp = (Resolve-Path -LiteralPath $tempRoot).ProviderPath.TrimEnd('\')

@@ -37,6 +37,17 @@ A lighter report that skips per-object parsing and per-device exports:
 .\Invoke-CMInventory.ps1 -SkipDetails -SkipDeviceList
 ```
 
+To check an update against a site with smaller inputs, run:
+
+```powershell
+.\Invoke-CMInventory.ps1 -QuickTest -NoZip
+```
+
+Quick test runs collect up to 20 rows per section and bound the slower per-object lookups.
+They still connect to the site and write a separate `QuickTest` folder. The HTML and summary CSV
+mark counts as sampled. Early sampling can miss matches or leave some joins incomplete, and provider
+cmdlets that buffer their own results can still take time. Omit `-QuickTest` for a full inventory.
+
 ## Parameters
 
 | Parameter | Default | Purpose |
@@ -49,6 +60,7 @@ A lighter report that skips per-object parsing and per-device exports:
 | `-SkipDetails` | off | Skips slow per-object parsing: deployment types, CI settings, TS steps, client setting values |
 | `-SkipDeviceList` | off | Omits device, BitLocker and co-management rows, direct collection membership rules, and detailed local administrator inventory. Queries needed for aggregate counts still run |
 | `-NoZip` | off | Does not create the ZIP |
+| `-QuickTest` | off | Samples up to 20 rows per section and bounds detail lookups |
 | `-IncludeSensitiveData` | off | Adds raw XML, scripts, command lines, trace excerpts, variable values and other detailed fields |
 | `-ExploitGuardPolicyName` | none | One or more exact policy names from the Exploit Guard console view, for policies that lack identifying metadata |
 

@@ -58,6 +58,10 @@
 .PARAMETER NoZip
     Does not create a ZIP of the output folder.
 
+.PARAMETER QuickTest
+    Queries the connected site and samples up to 20 results per section. Expensive detail lookups are
+    bounded as well. The report and its counts are for verification only.
+
 .PARAMETER IncludeSensitiveData
     Also exports raw XML, script bodies, command lines, collection variable values and other detailed
     text. XML masking is best effort. Treat this output as sensitive and review it before sharing.
@@ -75,6 +79,9 @@
 .EXAMPLE
     .\Invoke-CMInventory.ps1 -SkipDetails -SkipDeviceList
 
+.EXAMPLE
+    .\Invoke-CMInventory.ps1 -QuickTest -NoZip
+
 .NOTES
     Run on a machine with the Configuration Manager console installed, in Windows PowerShell 5.1 (x64)
     or PowerShell 7. Requires at least read access (e.g. Read-only Analyst) with all security scopes,
@@ -91,12 +98,14 @@ param(
     [switch]$SkipDetails,
     [switch]$SkipDeviceList,
     [switch]$NoZip,
+    [switch]$QuickTest,
     [switch]$IncludeSensitiveData,
     [string[]]$ExploitGuardPolicyName = @()
 )
 
 $ErrorActionPreference = 'Stop'
 $CMPSSuppressFastNotUsedCheck = $true
+$sampleLimit = if ($QuickTest) { @{ First = 20 } } else { @{} }
 
 #region ---------- Output setup ----------
 $outputProvider = $null
@@ -106,7 +115,8 @@ if ($outputProvider.Name -ne 'FileSystem') { throw 'OutputPath must point to a f
 [IO.Directory]::CreateDirectory($outputRoot) | Out-Null
 $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
 $runId = [guid]::NewGuid().ToString('N')
-$RunFolder = Join-Path $outputRoot ('{0}-CMInventory-{1}-{2}' -f $CustomerTag, $stamp, $runId)
+$runLabel = if ($QuickTest) { 'CMInventory-QuickTest' } else { 'CMInventory' }
+$RunFolder = Join-Path $outputRoot ('{0}-{1}-{2}-{3}' -f $CustomerTag, $runLabel, $stamp, $runId)
 if ([IO.Directory]::Exists($RunFolder)) { throw "Run folder already exists: $RunFolder" }
 [IO.Directory]::CreateDirectory($RunFolder) | Out-Null
 $RawXml = Join-Path $RunFolder 'Raw\Xml'
@@ -453,7 +463,8 @@ function Invoke-Section {
         if ($script:SectionStatus[$source] -eq 'Partial') { Add-SectionIssue "Source section is partial: $source" }
     }
     try {
-        $data   = & $ScriptBlock
+        $data = if ($QuickTest) { & $ScriptBlock | Where-Object { $null -ne $_ } | Select-Object @sampleLimit }
+                else { & $ScriptBlock }
         $count = if ($SuppressCsv) { @($data | Where-Object { $null -ne $_ }).Count } else { Export-Data -Name $Name -Data $data }
         $status = if ($sectionIssues.Count) { if ($count) { 'Partial' } else { 'Failed' } } elseif ($count) { 'OK' } else { 'No results' }
         $level = if ($status -eq 'Failed') { 'ERROR' } elseif ($status -eq 'Partial') { 'WARN' } elseif ($status -eq 'OK') { 'OK' } else { 'INFO' }
@@ -478,7 +489,7 @@ function Get-SmsInstance {
     $p = @{ CimSession = $script:Cim; Namespace = $script:Namespace; ClassName = $ClassName; ErrorAction = 'Stop' }
     if ($Filter) { $p.Filter = $Filter }
     if ($Property) { $p.Property = $Property }
-    Get-CimInstance @p
+    Get-CimInstance @p | Select-Object @sampleLimit
 }
 
 function Get-XmlText {
@@ -546,6 +557,7 @@ $LocalAdminPattern = '(?i)(net(\.exe)?\s+localgroup|(Add|Remove|Get)-LocalGroupM
 
 #region ---------- Connect ----------
 Write-Log ('Output folder: {0}' -f $RunFolder)
+if ($QuickTest) { Write-Log ('Quick test: at most {0} rows per section. Counts describe the sample.' -f $sampleLimit.First) }
 $OriginalLocation = Get-Location
 $createdDrive = $false
 $changedLocation = $false
@@ -612,7 +624,7 @@ if ($ProviderMachineName) {
 #region ---------- 01 Site infrastructure ----------
 $A = 'Site'
 Invoke-Section -Area $A -Name '01_Sites' -RequiredCmdlets 'Get-CMSite' -ScriptBlock {
-    $sites = @(Get-CMSite)
+    $sites = @(Get-CMSite | Select-Object @sampleLimit)
     $script:Kpi['Site version'] = (@($sites | ForEach-Object { '{0} {1} (build {2})' -f $_.SiteCode, $_.Version, $_.BuildNumber }) -join '; ')
     $sites | ConvertTo-FlatObject
 }
@@ -620,7 +632,7 @@ Invoke-Section -Area $A -Name '01_SiteUpdates' -RequiredCmdlets 'Get-CMSiteUpdat
     Get-CMSiteUpdate -Fast | Select-Object Name, FullVersion, State, DateReleased, Description, PackageGuid
 }
 Invoke-Section -Area $A -Name '01_SiteSystemRoles' -RequiredCmdlets 'Get-CMSiteRole' -ScriptBlock {
-    Get-CMSiteRole | ForEach-Object {
+    Get-CMSiteRole | Select-Object @sampleLimit | ForEach-Object {
         [pscustomobject]@{
             SiteCode = $_.SiteCode
             Server   = ($_.NetworkOSPath -replace '^\\\\', '')
@@ -665,7 +677,7 @@ Invoke-Section -Area $A -Name '01_BoundaryGroups' -RequiredCmdlets 'Get-CMBounda
     Get-CMBoundaryGroup | Select-Object Name, GroupID, Description, DefaultSiteCode, MemberCount, SiteSystemCount, CreatedBy, CreatedOn, ModifiedBy, ModifiedOn
 }
 Invoke-Section -Area $A -Name '01_DiscoveryMethods' -RequiredCmdlets 'Get-CMDiscoveryMethod' -ScriptBlock {
-    foreach ($dm in @(Get-CMDiscoveryMethod)) {
+    foreach ($dm in (Get-CMDiscoveryMethod | Select-Object @sampleLimit)) {
         foreach ($p in @($dm.Props)) {
             [pscustomobject]@{
                 Component = $dm.ComponentName
@@ -719,7 +731,7 @@ $script:Devices = @()
 $script:OsBuilds = @{}
 Invoke-Section -Area $A -Name '03_Devices' -RequiredCmdlets 'Get-CMDevice' -SuppressCsv:$SkipDeviceList `
     -EmptyDetail 'No visible All Systems records. Check collection access before interpreting counts.' -ScriptBlock {
-    $script:Devices = @(Get-CMDevice -Fast)
+    $script:Devices = @(Get-CMDevice -Fast | Select-Object @sampleLimit)
     foreach ($device in $script:Devices) {
         if ($null -ne $device.ResourceID) { $script:DeviceMap[[string]$device.ResourceID] = $device.Name }
     }
@@ -765,7 +777,7 @@ Invoke-Section -Area $A -Name '03_OSBuildSummary' -RequiresSection '03_Devices' 
 $A = 'Client settings'
 $script:ClientSettings = @()
 Invoke-Section -Area $A -Name '04_ClientSettings' -RequiredCmdlets 'Get-CMClientSetting' -ScriptBlock {
-    $script:ClientSettings = @(Get-CMClientSetting)
+    $script:ClientSettings = @(Get-CMClientSetting | Select-Object @sampleLimit)
     $script:ClientSettings | ForEach-Object {
         [pscustomobject]@{
             Name        = $_.Name
@@ -796,8 +808,11 @@ Invoke-Section -Area $A -Name '04_ClientSettingValues' -Detail -RequiresSection 
     $pType = (Get-Command Get-CMClientSetting).Parameters['Setting'].ParameterType
     if ($pType.IsGenericType) { $pType = $pType.GetGenericArguments()[0] }
     $types = @([Enum]::GetNames($pType) | Where-Object { $_ -ne 'All' })
-    foreach ($cs in $script:ClientSettings) {
+    $lookups = 0
+    :settings foreach ($cs in $script:ClientSettings) {
         foreach ($t in $types) {
+            if ($QuickTest -and $lookups -ge $sampleLimit.First) { break settings }
+            $lookups++
             try { $r = Get-CMClientSetting -Id $cs.SettingsID -Setting $t -ErrorAction Stop }
             catch { Add-SectionIssue ('Client setting {0}, type {1}: {2}' -f $cs.SettingsID, $t, (Get-ReportError $_)); continue }
             if ($null -eq $r) { continue }
@@ -815,7 +830,7 @@ Invoke-Section -Area $A -Name '04_ClientSettingValues' -Detail -RequiresSection 
 $A = 'Collections'
 $script:Collections = @()
 Invoke-Section -Area $A -Name '05_Collections' -RequiredCmdlets 'Get-CMCollection' -ScriptBlock {
-    $script:Collections = @(Get-CMCollection)
+    $script:Collections = @(Get-CMCollection | Select-Object @sampleLimit)
     $script:Kpi['Collections'] = $script:Collections.Count
     $script:Collections | ForEach-Object {
         [pscustomobject]@{
@@ -866,7 +881,7 @@ Invoke-Section -Area $A -Name '05_CollectionRules' -RequiresSection '05_Collecti
 }
 Invoke-Section -Area $A -Name '05_MaintenanceWindows' -RequiresSection '05_Collections' -RequiredCmdlets 'Get-CMMaintenanceWindow' -ScriptBlock {
     foreach ($c in @($script:Collections | Where-Object { $_.ServiceWindowsCount -gt 0 })) {
-        try { $windows = @(Get-CMMaintenanceWindow -CollectionId $c.CollectionID) }
+        try { $windows = @(Get-CMMaintenanceWindow -CollectionId $c.CollectionID | Select-Object @sampleLimit) }
         catch { Add-SectionIssue ('Maintenance windows for {0}: {1}' -f $c.CollectionID, (Get-ReportError $_)); continue }
         foreach ($mw in $windows) {
             [pscustomobject]@{
@@ -885,7 +900,7 @@ Invoke-Section -Area $A -Name '05_MaintenanceWindows' -RequiresSection '05_Colle
 }
 Invoke-Section -Area $A -Name '05_CollectionVariables' -RequiresSection '05_Collections' -RequiredCmdlets 'Get-CMDeviceCollectionVariable' -ScriptBlock {
     foreach ($c in @($script:Collections | Where-Object { $_.CollectionVariablesCount -gt 0 })) {
-        try { $variables = @(Get-CMDeviceCollectionVariable -CollectionId $c.CollectionID) }
+        try { $variables = @(Get-CMDeviceCollectionVariable -CollectionId $c.CollectionID | Select-Object @sampleLimit) }
         catch { Add-SectionIssue ('Collection variables for {0}: {1}' -f $c.CollectionID, (Get-ReportError $_)); continue }
         foreach ($v in $variables) {
             [pscustomobject]@{
@@ -903,7 +918,7 @@ Invoke-Section -Area $A -Name '05_CollectionVariables' -RequiresSection '05_Coll
 $A = 'Applications'
 $script:Apps = @()
 Invoke-Section -Area $A -Name '06_Applications' -RequiredCmdlets 'Get-CMApplication' -ScriptBlock {
-    $script:Apps = @(Get-CMApplication -Fast | Where-Object { $_.IsLatest -ne $false })
+    $script:Apps = @(Get-CMApplication -Fast | Select-Object @sampleLimit | Where-Object { $_.IsLatest -ne $false })
     $rows = @($script:Apps | ForEach-Object {
         [pscustomobject]@{
             Name             = $_.LocalizedDisplayName
@@ -938,8 +953,10 @@ Invoke-Section -Area $A -Name '06_DeploymentTypes' -Detail -RequiresSection '06_
     $i = 0
     foreach ($app in $script:Apps) {
         $i++
-        Write-Progress -Activity 'Deployment types' -Status $app.LocalizedDisplayName -PercentComplete (100 * $i / [math]::Max(1, $script:Apps.Count))
-        try { $dts = @(Get-CMDeploymentType -InputObject $app) }
+        if (-not $QuickTest) {
+            Write-Progress -Activity 'Deployment types' -Status $app.LocalizedDisplayName -PercentComplete (100 * $i / [math]::Max(1, $script:Apps.Count))
+        }
+        try { $dts = @(Get-CMDeploymentType -InputObject $app | Select-Object @sampleLimit) }
         catch { Add-SectionIssue ('Deployment types for application {0}: {1}' -f $app.CI_ID, (Get-ReportError $_)); continue }
         foreach ($dt in $dts) {
             $obj = '{0} / {1}' -f $app.LocalizedDisplayName, $dt.LocalizedDisplayName
@@ -1010,14 +1027,14 @@ Invoke-Section -Area $A -Name '06_DeploymentTypes' -Detail -RequiresSection '06_
             }
         }
     }
-    Write-Progress -Activity 'Deployment types' -Completed
+    if (-not $QuickTest) { Write-Progress -Activity 'Deployment types' -Completed }
 }
 #endregion
 
 #region ---------- 07 Deployments ----------
 $A = 'Deployments'
 Invoke-Section -Area $A -Name '07_Deployments' -RequiredCmdlets 'Get-CMDeployment' -ScriptBlock {
-    $rows = @(Get-CMDeployment | ForEach-Object {
+    $rows = @(Get-CMDeployment | Select-Object @sampleLimit | ForEach-Object {
         [pscustomobject]@{
             Software          = $_.SoftwareName
             FeatureType       = $(if ($FeatureTypes.ContainsKey([int]$_.FeatureType)) { $FeatureTypes[[int]$_.FeatureType] } else { $_.FeatureType })
@@ -1069,7 +1086,7 @@ Invoke-Section -Area $A -Name '08_Programs' -RequiredCmdlets 'Get-CMProgram' -Sc
 $A = 'OSD'
 $script:TaskSequences = @()
 Invoke-Section -Area $A -Name '09_TaskSequences' -RequiredCmdlets 'Get-CMTaskSequence' -ScriptBlock {
-    $script:TaskSequences = @(Get-CMTaskSequence -Fast)
+    $script:TaskSequences = @(Get-CMTaskSequence -Fast | Select-Object @sampleLimit)
     $script:TaskSequences | Select-Object Name, PackageID, Description, BootImageID, TsEnabled, ReferencesCount,
         @{n = 'LastRefresh'; e = { Format-Value $_.LastRefreshTime } }, ObjectPath
 }
@@ -1077,7 +1094,7 @@ Invoke-Section -Area $A -Name '09_TaskSequenceSteps' -Detail -RequiresSection '0
     foreach ($ts in $script:TaskSequences) {
         try {
             $full  = Get-CMTaskSequence -TaskSequencePackageId $ts.PackageID
-            $steps = @(Get-CMTaskSequenceStep -InputObject $full)
+            $steps = @(Get-CMTaskSequenceStep -InputObject $full | Select-Object @sampleLimit)
         }
         catch { Add-SectionIssue ('Task sequence {0}: {1}' -f $ts.PackageID, (Get-ReportError $_)); continue }
         $n = 0
@@ -1158,7 +1175,7 @@ Invoke-Section -Area $A -Name '10_SUDeploymentPackages' -RequiredCmdlets 'Get-CM
     Get-CMSoftwareUpdateDeploymentPackage | Select-Object Name, PackageID, PkgSourcePath, PackageSize, @{n = 'LastRefresh'; e = { Format-Value $_.LastRefreshTime } }
 }
 Invoke-Section -Area $A -Name '10_SubscribedProductsAndClassifications' -RequiredCmdlets 'Get-CMSoftwareUpdateCategory' -ScriptBlock {
-    Get-CMSoftwareUpdateCategory | Where-Object { $_.IsSubscribed } |
+    Get-CMSoftwareUpdateCategory | Select-Object @sampleLimit | Where-Object { $_.IsSubscribed } |
         Select-Object @{n = 'Type'; e = { $_.CategoryTypeName } }, @{n = 'Name'; e = { $_.LocalizedCategoryInstanceName } } | Sort-Object Type, Name
 }
 Invoke-Section -Area $A -Name '10_SUSyncStatus' -RequiredCmdlets 'Get-CMSoftwareUpdateSyncStatus' -ScriptBlock {
@@ -1176,7 +1193,7 @@ Invoke-Section -Area $A -Name '10_ThirdPartyUpdateCatalogs' -RequiredCmdlets 'Ge
 $A = 'Compliance'
 $script:CIs = @()
 Invoke-Section -Area $A -Name '11_ConfigurationItems' -RequiredCmdlets 'Get-CMConfigurationItem' -ScriptBlock {
-    $script:CIs = @(Get-CMConfigurationItem -Fast)
+    $script:CIs = @(Get-CMConfigurationItem -Fast | Select-Object @sampleLimit)
     $script:CIs | Select-Object @{n = 'Name'; e = { $_.LocalizedDisplayName } }, CI_ID, ModelName, CIType_ID, CIVersion, IsUserDefined,
         IsAssigned, IsEnabled, IsExpired, LocalizedDescription, ObjectPath, CreatedBy, LastModifiedBy,
         @{n = 'DateCreated'; e = { Format-Value $_.DateCreated } }, @{n = 'DateLastModified'; e = { Format-Value $_.DateLastModified } }
@@ -1259,7 +1276,7 @@ Invoke-Section -Area $A -Name '12_FirewallPolicies' -RequiredCmdlets 'Get-CMWind
 $configurationPolicyCommand = Get-Command -Name Get-CMConfigurationPolicy -ErrorAction SilentlyContinue
 $script:ConfigurationPolicies = @()
 Invoke-Section -Area $A -Name '12_AllConfigurationPolicies' -RequiresCim:(-not $configurationPolicyCommand) -ScriptBlock {
-    $script:ConfigurationPolicies = @(if ($configurationPolicyCommand) { Get-CMConfigurationPolicy -Fast | Where-Object { $_.IsLatest -ne $false } }
+    $script:ConfigurationPolicies = @(if ($configurationPolicyCommand) { Get-CMConfigurationPolicy -Fast | Select-Object @sampleLimit | Where-Object { $_.IsLatest -ne $false } }
                                      else { Get-SmsInstance -ClassName 'SMS_ConfigurationPolicy' -Filter 'IsLatest=1' })
     $script:ConfigurationPolicies |
         Select-Object @{n = 'Name'; e = { $_.LocalizedDisplayName } }, CI_ID, ModelName, @{n = 'Categories'; e = { Format-Value $_.LocalizedCategoryInstanceNames } },
@@ -1295,7 +1312,7 @@ Invoke-Section -Area $A -Name '12_ExploitGuardPolicies' -RequiresSection '12_All
         }
     }
     $missingNames = @($ExploitGuardPolicyName | Where-Object { -not $matchedNames.ContainsKey($_) })
-    if ($missingNames.Count) { Add-SectionIssue ('{0} supplied Exploit Guard policy names were not returned by the provider.' -f $missingNames.Count) }
+    if ($missingNames.Count -and -not $QuickTest) { Add-SectionIssue ('{0} supplied Exploit Guard policy names were not returned by the provider.' -f $missingNames.Count) }
 }
 #endregion
 
@@ -1352,7 +1369,7 @@ Invoke-Section -Area $A -Name '13_BitLockerVolumeStatus' -RequiresCim -SuppressC
 #region ---------- 14 Co-management and cloud ----------
 $A = 'Co-management'
 Invoke-Section -Area $A -Name '14_CoManagementPolicy' -RequiredCmdlets 'Get-CMConfigurationPolicy' -ScriptBlock {
-    $policies = @(Get-CMConfigurationPolicy -Fast | Where-Object {
+    $policies = @(Get-CMConfigurationPolicy -Fast | Select-Object @sampleLimit | Where-Object {
         $_.CategoryInstance_UniqueIDs -contains 'SettingsAndPolicy:SMS_CoManagementSettings' -or
         $_.LocalizedDisplayName -in @('CoMgmtSettingsProd', 'CoMgmtSettingsPilot')
     })
@@ -1454,7 +1471,7 @@ $profileCmdlets = [ordered]@{
 Invoke-Section -Area $A -Name '15_CertificateAndOtherProfiles' -OneOfCmdlets @($profileCmdlets.Keys) -ScriptBlock {
     foreach ($cmd in $profileCmdlets.Keys) {
         if (-not (Get-Command -Name $cmd -ErrorAction SilentlyContinue)) { continue }
-        try { $profiles = @(& $cmd) }
+        try { $profiles = @(& $cmd | Select-Object @sampleLimit) }
         catch { Add-SectionIssue ('{0}: {1}' -f $cmd, (Get-ReportError $_)); continue }
         foreach ($o in $profiles) {
             [pscustomobject]@{
@@ -1514,13 +1531,14 @@ Invoke-Section -Area $A -Name '17_LocalAdmin_Traces' -ScriptBlock {
             }
         }
     }
-    $hits = @($hits | Sort-Object Source, Object, Field, Match -Unique)
+    $hits = @($hits | Sort-Object Source, Object, Field, Match -Unique | Select-Object @sampleLimit)
     $script:Kpi['Local admin/LAPS traces in CM content'] = $hits.Count
     if ($SkipDetails) { Write-Log '17_LocalAdmin_Traces: -SkipDetails reduces coverage (no DT/CI/TS step text).' 'WARN' }
     $hits
 }
 Invoke-Section -Area $A -Name '17_HardwareInventoryClasses' -RequiresCim -ScriptBlock {
-    $classes = @(Get-CimClass -CimSession $script:Cim -Namespace $script:Namespace -ClassName 'SMS_G_System_*' -ErrorAction Stop | Sort-Object CimClassName)
+    $classes = @(Get-CimClass -CimSession $script:Cim -Namespace $script:Namespace -ClassName 'SMS_G_System_*' -ErrorAction Stop |
+        Select-Object @sampleLimit | Sort-Object CimClassName)
     $pattern = '(?i)ADMIN|LOCALGROUP|LOCAL_GROUP|GROUPMEMBER|GROUP_MEMBER|LAPS'
     foreach ($cl in $classes) {
         $isAdmin = $cl.CimClassName -match $pattern
@@ -1551,7 +1569,10 @@ finally {
 }
 
 #region ---------- Summary and ZIP ----------
-$script:Summary | Export-Csv -LiteralPath (Join-Path $RunFolder '00_Summary.csv') -NoTypeInformation -Delimiter $Delimiter -Encoding $CsvEncoding
+$summaryRows = if ($QuickTest) {
+    $script:Summary | Select-Object -Property *, @{Name = 'SampleLimit'; Expression = { $sampleLimit.First } }
+} else { $script:Summary }
+$summaryRows | Export-Csv -LiteralPath (Join-Path $RunFolder '00_Summary.csv') -NoTypeInformation -Delimiter $Delimiter -Encoding $CsvEncoding
 
 $kpiHtml = ($script:Kpi.GetEnumerator() | ForEach-Object { [pscustomobject]@{ Metric = $_.Key; Value = $_.Value } } | ConvertTo-Html -Fragment) -join "`n"
 $areaHtml = ConvertTo-InventoryAreaHtml $script:Summary
@@ -1571,11 +1592,15 @@ $htmlSite = [Net.WebUtility]::HtmlEncode($SiteCode)
 $htmlProvider = if ($ProviderMachineName) { [Net.WebUtility]::HtmlEncode($ProviderMachineName) } else { 'Unverified' }
 $exportNote = if ($IncludeSensitiveData) { 'Sensitive export is enabled. Raw XML masking is best effort. Script bodies and detailed text can contain credentials.' }
               else { 'The default export contains selected inventory fields. Review customer-specific details before sharing.' }
+$sampleBanner = if ($QuickTest) {
+    '<p class="status partial"><strong>Quick test sample.</strong> Up to {0} rows per section. The counts and matches reflect sampled data.</p>' -f $sampleLimit.First
+}
 $html = @"
 <!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>CM inventory $htmlTag</title><style>$css</style></head>
 <body>
 <h1>Configuration Manager inventory - $htmlTag</h1>
+$sampleBanner
 <p>Site $htmlSite, SMS Provider $htmlProvider, run $(Get-Date -Format 'yyyy-MM-dd HH:mm'). Module version $($cmModule.Version).</p>
 <p>Counts reflect records returned to the caller. Compare coverage against the intended site scope before relying on totals.</p>
 <p><a href="#inventory-areas">Jump to inventory areas</a> &middot; <a href="00_Summary.csv">Section summary CSV</a> &middot; <a href="00_Log.txt">Run log</a></p>
