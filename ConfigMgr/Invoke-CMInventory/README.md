@@ -7,7 +7,8 @@ against the SMS Provider for status and inventory data) and writes a unique time
 - CSVs of selected inventory fields (semicolon-delimited, UTF-8 with BOM)
 - With `-IncludeSensitiveData`, `Raw\Xml` for deeper analysis and `Raw\Scripts` for detection,
   CI discovery/remediation and Run Scripts bodies
-- `00_Summary.html` / `00_Summary.csv` with key metrics and per-section status, and `00_Log.txt`
+- `00_Summary.html` with key metrics, expandable inventory areas and CSV previews, plus
+  `00_Summary.csv` and `00_Log.txt`
 - a ZIP of the whole folder
 
 Useful as a take-over/assessment snapshot ("what is actually in this site?") and as input for
@@ -30,7 +31,7 @@ If no CMSite drive exists, specify the site and SMS Provider:
 .\Invoke-CMInventory.ps1 -SiteCode P01 -ProviderMachineName cm01.contoso.local -CustomerTag k-xyz
 ```
 
-A faster, lighter run that skips per-object parsing and the full device list:
+A lighter report that skips per-object parsing and per-device exports:
 
 ```powershell
 .\Invoke-CMInventory.ps1 -SkipDetails -SkipDeviceList
@@ -46,9 +47,10 @@ A faster, lighter run that skips per-object parsing and the full device list:
 | `-CustomerTag` | `CM` | Prefix for the run folder and ZIP |
 | `-Delimiter` | `;` | CSV delimiter |
 | `-SkipDetails` | off | Skips slow per-object parsing: deployment types, CI settings, TS steps, client setting values |
-| `-SkipDeviceList` | off | Skips the full device CSV. Device queries, summaries and other per-device exports still run |
+| `-SkipDeviceList` | off | Omits device, BitLocker and co-management rows, direct collection membership rules, and detailed local administrator inventory. Queries needed for aggregate counts still run |
 | `-NoZip` | off | Does not create the ZIP |
 | `-IncludeSensitiveData` | off | Adds raw XML, scripts, command lines, trace excerpts, variable values and other detailed fields |
+| `-ExploitGuardPolicyName` | none | One or more exact policy names from the Exploit Guard console view, for policies that lack identifying metadata |
 
 ## Requirements
 
@@ -60,6 +62,12 @@ A faster, lighter run that skips per-object parsing and the full device list:
 `00_Summary.csv` and the HTML summary distinguish successful, empty, partial, failed, unavailable
 and intentionally skipped sections. A missing cmdlet or WMI connection makes a section unavailable.
 Counts reflect records the caller could see. Verify site and collection coverage before using totals.
+
+Start with `00_Summary.html`. Expand any of the 17 areas to see section status, row counts,
+and up to eight rows of selected fields per CSV. Deployment and distribution previews show
+the rows with the most errors first. Use the CSV links for complete results. The previews use
+the default inventory fields even when `-IncludeSensitiveData` is enabled. Additional sensitive
+hardware inventory CSVs are listed by name and row count.
 
 ## What is collected
 
@@ -102,6 +110,11 @@ command lines and other free text may contain credentials. Review all opted-in o
   `-SkipDetails` for a first pass.
 - BitLocker reports protection for distinct devices with a known `C:` status and shows coverage
   separately. Unknown or conflicting states do not count as `Protection off`.
+- The Exploit Guard section uses the general configuration policy inventory. It labels matches by
+  category, model, or display name. If a policy visible in the console is missing, pass its exact
+  name with `-ExploitGuardPolicyName`. An empty match list is inconclusive.
+- `-SkipDeviceList` reduces report output. Names and other identifiers can still appear in site
+  metadata or opted-in raw content. Review the report before sharing.
 
 ## Offline regression test
 

@@ -12,6 +12,7 @@ $clock = [datetime]'2026-12-04T10:00:00'
 $commandMarker = 'CM_TEST_COMMAND_LINE_4721'
 $rawMarker = 'CM_TEST_RAW_SCRIPT_6382'
 $xmlMarker = 'CM_TEST_XML_CREDENTIAL_0362'
+$firstProgramName = 'Test program 01 <QA & Pilot>'
 $drive = [pscustomobject]@{
     Name = 'P01'
     Root = 'site-server.invalid'
@@ -41,7 +42,8 @@ function Get-Command {
     param([string[]]$Name)
     foreach ($commandName in $Name) {
         if ($commandName -in 'Get-CMProgram', 'Get-CMScript', 'Get-CMDevice', 'Get-CMConnectionManager',
-            'Get-CMWindowsFirewallPolicy', 'Get-CMCollection', 'Get-CMMaintenanceWindow') {
+            'Get-CMWindowsFirewallPolicy', 'Get-CMCollection', 'Get-CMMaintenanceWindow', 'Get-CMDeployment',
+            'Get-CMConfigurationItem', 'Get-CMConfigurationItemXMLDefinition', 'Get-CMConfigurationPolicy') {
             Microsoft.PowerShell.Core\Get-Command -Name $commandName -CommandType Function -ErrorAction Stop
         }
     }
@@ -125,6 +127,7 @@ function Get-CimClass {
     param($CimSession, [string]$Namespace, [string]$ClassName)
     Assert $CimSession.MockSession 'Only the synthetic CIM session may be queried.'
     $testState.CimNamespaces.Add($Namespace)
+    [pscustomobject]@{ CimClassName = 'SMS_G_System_LocalGroupMember' }
 }
 
 function Get-CimInstance {
@@ -144,6 +147,8 @@ function Get-CimInstance {
         [pscustomobject]@{ ResourceID = 101; DriveLetter = 'C:'; ProtectionStatus = 1 }
         [pscustomobject]@{ ResourceID = 102; DriveLetter = 'C:'; ProtectionStatus = 0 }
         [pscustomobject]@{ ResourceID = 103; DriveLetter = 'C:'; ProtectionStatus = $null }
+    } elseif ($ClassName -eq 'SMS_G_System_LocalGroupMember') {
+        [pscustomobject]@{ ResourceID = 101; MemberName = 'Test member' }
     }
 }
 
@@ -162,12 +167,28 @@ function Get-CMDevice {
 }
 
 function Get-CMProgram {
-    [pscustomobject]@{
-        PackageName = 'Test package'
-        PackageID = 'P0100001'
-        ProgramName = 'Test program'
-        CommandLine = 'net.exe localgroup Administrators ' + $commandMarker
-        Duration = 15
+    foreach ($number in 1..10) {
+        [pscustomobject]@{
+            PackageName = 'Test package'
+            PackageID = 'P0100001'
+            ProgramName = if ($number -eq 1) { $firstProgramName } else { 'Test program {0:00}' -f $number }
+            CommandLine = if ($number -eq 1) { 'net.exe localgroup Administrators ' + $commandMarker } else { 'install.exe /quiet' }
+            Duration = 15
+        }
+    }
+}
+
+function Get-CMDeployment {
+    foreach ($number in 0..9) {
+        [pscustomobject]@{
+            SoftwareName = 'Test deployment {0:00}' -f $number
+            CollectionName = 'Test collection'
+            FeatureType = 1
+            DeploymentIntent = 1
+            NumberTargeted = 20
+            NumberErrors = $number
+            NumberUnknown = 0
+        }
     }
 }
 
@@ -190,7 +211,15 @@ function Get-CMWindowsFirewallPolicy {
 }
 
 function Get-CMCollection {
-    [pscustomobject]@{ CollectionID = 'P0100001'; Name = 'First collection'; ServiceWindowsCount = 1 }
+    [pscustomobject]@{
+        CollectionID = 'P0100001'
+        Name = 'First collection'
+        ServiceWindowsCount = 1
+        CollectionRules = @(
+            [pscustomobject]@{ ObjectClass = 'SMS_CollectionRuleDirect'; RuleName = 'Test endpoint'; ResourceID = 101 }
+            [pscustomobject]@{ ObjectClass = 'SMS_CollectionRuleQuery'; RuleName = 'Windows endpoints' }
+        )
+    }
     [pscustomobject]@{ CollectionID = 'P0100002'; Name = 'Second collection'; ServiceWindowsCount = 1 }
 }
 
@@ -200,12 +229,40 @@ function Get-CMMaintenanceWindow {
     [pscustomobject]@{ Name = 'Test window'; IsEnabled = $true; ServiceWindowType = 1 }
 }
 
+function Get-CMConfigurationItem {
+    param([switch]$Fast)
+    Assert $Fast 'The inventory should use the dedicated XML getter for CI details.'
+    [pscustomobject]@{ CI_ID = 401; LocalizedDisplayName = 'Malformed CI'; IsUserDefined = $true }
+    [pscustomobject]@{ CI_ID = 402; LocalizedDisplayName = 'Valid CI'; IsUserDefined = $true }
+}
+
+function Get-CMConfigurationItemXMLDefinition {
+    param([int]$Id)
+    if ($Id -eq 401) { return '<DesiredConfigurationDigest><General>' }
+    @'
+<DesiredConfigurationDigest xmlns="http://schemas.microsoft.com/SystemsCenterConfigurationManager/2006/03/24/DesiredConfiguration">
+  <General><Settings><ScriptSetting DataType="String"><Annotation><DisplayName Text="Test CI setting" /></Annotation>
+    <DiscoveryScriptBody ScriptType="PowerShell">Write-Output 'CM_TEST_CI_SCRIPT_9453'</DiscoveryScriptBody>
+  </ScriptSetting></Settings><Rules><Rule /></Rules></General>
+</DesiredConfigurationDigest>
+'@
+}
+
+function Get-CMConfigurationPolicy {
+    param([switch]$Fast, [int]$Id)
+    if ($Id) { return [pscustomobject]@{ CI_ID = $Id; SDMPackageXML = '<DesiredConfigurationDigest />' } }
+    [pscustomobject]@{ CI_ID = 501; LocalizedDisplayName = 'Controlled folders'; ModelName = 'cfg1'; CategoryInstance_UniqueIDs = 'SettingsAndPolicy:WindowsDefenderExploitGuard' }
+    [pscustomobject]@{ CI_ID = 502; LocalizedDisplayName = 'Enterprise protection'; ModelName = 'cfg2' }
+    [pscustomobject]@{ CI_ID = 503; LocalizedDisplayName = 'Unrelated policy'; ModelName = 'cfg3' }
+}
+
 function Invoke-TestInventory {
-    param([string]$Tag = 'Fixture', [switch]$IncludeSensitiveData, [switch]$NoZip)
+    param([string]$Tag = 'Fixture', [switch]$IncludeSensitiveData, [switch]$NoZip, [switch]$IncludeDetails, [switch]$SkipDeviceList)
     $output = Join-Path $work 'inventory'
     $before = @(Get-ChildItem -LiteralPath $output -Directory -ErrorAction SilentlyContinue | Select-Object -ExpandProperty FullName)
     & $subject -SiteCode $drive.Name -OutputPath '.\inventory' -CustomerTag $Tag `
-        -SkipDetails -IncludeSensitiveData:$IncludeSensitiveData -NoZip:$NoZip 6>$null
+        -SkipDetails:(-not $IncludeDetails) -IncludeSensitiveData:$IncludeSensitiveData -NoZip:$NoZip `
+        -SkipDeviceList:$SkipDeviceList -ExploitGuardPolicyName 'Enterprise protection' 6>$null
     Assert (-not $testState.AtSiteDrive) 'The original location must be restored.'
     $after = @(Get-ChildItem -LiteralPath $output -Directory | Where-Object FullName -NotIn $before)
     Assert ($after.Count -eq 1) 'Each invocation must create a unique directory beneath the relative output path.'
@@ -215,18 +272,24 @@ function Invoke-TestInventory {
 try {
     Microsoft.PowerShell.Management\Set-Location -LiteralPath $work
     $testState.RestorePath = (Microsoft.PowerShell.Management\Get-Location).Path
-    $safeRun = Invoke-TestInventory
-    $safeProgram = Import-Csv -LiteralPath (Join-Path $safeRun '08_Programs.csv') -Delimiter ';'
+    $safeRun = Invoke-TestInventory -IncludeDetails
+    $safePrograms = @(Import-Csv -LiteralPath (Join-Path $safeRun '08_Programs.csv') -Delimiter ';')
     $safeScript = Import-Csv -LiteralPath (Join-Path $safeRun '16_RunScripts.csv') -Delimiter ';'
-    Assert ($safeProgram.Program -eq 'Test program' -and $safeScript.Name -eq 'Test script') 'Default inventory should retain safe program and script metadata.'
+    Assert ($safePrograms.Count -eq 10 -and $safePrograms[0].Program -eq $firstProgramName -and $safeScript.Name -eq 'Test script') 'Default inventory should retain safe program and script metadata.'
     $safeFiles = Get-ChildItem -LiteralPath $safeRun -File -Recurse
     Assert (-not ($safeFiles | Select-String -Pattern $commandMarker, $rawMarker, $xmlMarker -SimpleMatch)) 'Default inventory exposed sensitive fields or raw content.'
     Assert (-not (Test-Path -LiteralPath (Join-Path $safeRun 'Raw'))) 'Default inventory must omit raw files.'
     $safeSummary = Import-Csv -LiteralPath (Join-Path $safeRun '00_Summary.csv') -Delimiter ';'
-    Assert (($safeSummary | Where-Object Section -eq '08_Programs').Status -eq 'OK') 'A single successfully exported row must count as OK.'
+    Assert (($safeSummary | Where-Object Section -eq '16_RunScripts').Status -eq 'OK') 'A single successfully exported row must count as OK.'
     Assert (($safeSummary | Where-Object Section -eq '01_SiteSystemStatus').Status -eq 'No results') 'An empty successful query must be distinguishable from a failure.'
     $partial = $safeSummary | Where-Object Section -eq '05_MaintenanceWindows'
     Assert ($partial.Status -eq 'Partial' -and $partial.Rows -eq '1' -and $partial.Issues -eq '1') 'A failed item must produce a partial summary and preserve successful rows.'
+    $ciSection = $safeSummary | Where-Object Section -eq '11_ConfigurationItemSettings'
+    $ciRow = Import-Csv -LiteralPath (Join-Path $safeRun '11_ConfigurationItemSettings.csv') -Delimiter ';'
+    Assert ($ciSection.Status -eq 'Partial' -and $ciSection.Detail -match 'Configuration item 401 XML.*line [0-9]+' -and $ciRow.Setting -eq 'Test CI setting' -and $ciRow.HasDiscoveryScript -eq 'True') 'Malformed CI XML must preserve other CI settings and identify the failing item and line.'
+    $guardRows = @(Import-Csv -LiteralPath (Join-Path $safeRun '12_ExploitGuardPolicies.csv') -Delimiter ';')
+    Assert ($guardRows.Count -eq 2 -and ($guardRows | Where-Object CI_ID -eq '501').MatchEvidence -like '*category*' -and
+        ($guardRows | Where-Object CI_ID -eq '502').MatchEvidence -eq 'Name supplied from console') 'Exploit Guard must use supported policy inventory and label both explicit and metadata matches.'
     $coState = Import-Csv -LiteralPath (Join-Path $safeRun '14_CoManagementDeviceState.csv') -Delimiter ';'
     Assert ($coState[0].WorkloadsDecoded -eq 'Co-management enabled, Office Click-to-Run apps') 'Workload bits must select the correct names.'
     Assert ($coState[2].CoManagementStatus -eq 'Not co-managed' -and $coState[3].CoManagementStatus -eq 'Unknown') 'Missing co-management state must be distinguishable from a confirmed negative.'
@@ -236,19 +299,55 @@ try {
     Assert ($safeHtml -match 'BitLocker C: protection \(devices with known status\)</td>\s*<td>1 of 2 \(') 'BitLocker must count distinct devices with known status.'
     Assert ($safeHtml -match 'BitLocker C: known status coverage \(visible All Systems records\)</td>\s*<td>2 of 3</td>') 'BitLocker coverage must be distinct from the protection rate.'
     Assert ($safeHtml -match 'Co-managed devices \(reported state\)</td>\s*<td>1</td>') 'The co-management count must use provider status and deduplicate devices.'
+    Assert ($safeHtml -match '<h[1-6]\b[^>]*>\s*Inventory areas\s*</h[1-6]>' -and
+        $safeHtml -match '<details\b[^>]*\bid="area-') 'The report must group sections under expandable inventory areas.'
+    $areaIds = @([regex]::Matches($safeHtml, '<details id="area-(\d{2})"') | ForEach-Object { $_.Groups[1].Value })
+    Assert (($areaIds -join ',') -eq ((1..17 | ForEach-Object { '{0:00}' -f $_ }) -join ',')) 'All 17 areas must appear in inventory order.'
+    foreach ($section in $safeSummary) {
+        Assert ($safeHtml.Contains($section.Section)) ('The HTML report omitted section {0}.' -f $section.Section)
+        $csvName = $section.Section + '.csv'
+        if (Test-Path -LiteralPath (Join-Path $safeRun $csvName) -PathType Leaf) {
+            Assert ($safeHtml.Contains(('href="{0}"' -f $csvName))) ('The HTML report omitted its link to {0}.' -f $csvName)
+        }
+    }
+    Assert ($safeHtml.Contains('Test program 01 &lt;QA &amp; Pilot&gt;') -and -not $safeHtml.Contains($firstProgramName)) 'The preview must HTML-encode cell text.'
+    foreach ($number in 2..8) {
+        Assert ($safeHtml.Contains(('Test program {0:00}' -f $number))) 'The preview must include each of the first eight program rows.'
+    }
+    Assert ($safeHtml -match '(?:showing\s+(?:the\s+)?(?:first\s+)?|first\s+)8\s+of\s+10\b' -and
+        $safeHtml -notmatch 'Test program (?:09|10)') 'The program preview must show eight rows and disclose that the CSV contains ten.'
+    Assert ($safeHtml -match '9 deployments with errors' -and $safeHtml.Contains('Test deployment 09') -and
+        $safeHtml -notmatch 'Test deployment (?:00|01)') 'The deployment section must summarize all rows and prioritize errors in its preview.'
     $safeZip = $safeRun + '.zip'
     Assert (Test-Path -LiteralPath $safeZip -PathType Leaf) 'The default inventory archive is missing.'
     $initialZipHash = (Get-FileHash -LiteralPath $safeZip).Hash
 
-    $detailedRun = Invoke-TestInventory -IncludeSensitiveData
-    $detailedProgram = Import-Csv -LiteralPath (Join-Path $detailedRun '08_Programs.csv') -Delimiter ';'
-    Assert ($detailedProgram.CommandLine -like "*$commandMarker*") 'The opted-in program command line was not exported.'
+    $detailedRun = Invoke-TestInventory -IncludeSensitiveData -IncludeDetails
+    $detailedPrograms = @(Import-Csv -LiteralPath (Join-Path $detailedRun '08_Programs.csv') -Delimiter ';')
+    Assert ($detailedPrograms[0].CommandLine -like "*$commandMarker*") 'The opted-in program command line was not exported.'
     $rawFiles = Get-ChildItem -LiteralPath (Join-Path $detailedRun 'Raw\Scripts') -Filter '*.ps1' -File
     Assert ($rawFiles | Select-String -Pattern $rawMarker -SimpleMatch) 'The opted-in script body was not exported.'
     $rawXml = Get-ChildItem -LiteralPath (Join-Path $detailedRun 'Raw\Xml') -Filter 'Firewall_*.xml' -File
     Assert (@($rawXml).Count -eq 1 -and -not ($rawXml | Select-String -Pattern $xmlMarker -SimpleMatch)) 'Raw XML masking must handle password elements and both literal and encoded attributes.'
+    $detailedHtml = Get-Content -LiteralPath (Join-Path $detailedRun '00_Summary.html') -Raw
+    Assert ($detailedHtml.Contains('Test program 01 &lt;QA &amp; Pilot&gt;')) 'Safe previews must remain visible when sensitive export is enabled.'
+    Assert (-not $detailedHtml.Contains('CM_TEST_CI_SCRIPT_9453')) 'CI discovery scripts must stay out of HTML.'
+    foreach ($marker in $commandMarker, $rawMarker, $xmlMarker) {
+        Assert (-not $detailedHtml.Contains($marker)) 'The HTML report exposed sensitive data when the detailed export was enabled.'
+    }
     Assert (Test-Path -LiteralPath ($detailedRun + '.zip') -PathType Leaf) 'The opted-in inventory archive is missing.'
     Assert ((Get-FileHash -LiteralPath $safeZip).Hash -eq $initialZipHash) 'A second run at the same time changed the first archive.'
+
+    $aggregateRun = Invoke-TestInventory -Tag 'Aggregate' -SkipDeviceList -IncludeSensitiveData -NoZip
+    foreach ($csv in '03_Devices.csv', '13_BitLockerVolumeStatus.csv', '14_CoManagementDeviceState.csv', '17_LocalAdminData_SMS_G_System_LocalGroupMember.csv') {
+        Assert (-not (Test-Path -LiteralPath (Join-Path $aggregateRun $csv))) "SkipDeviceList must suppress $csv."
+    }
+    $aggregateHtml = Get-Content -LiteralPath (Join-Path $aggregateRun '00_Summary.html') -Raw
+    Assert ($aggregateHtml -match 'Co-managed devices \(reported state\)</td>\s*<td>1</td>' -and
+        $aggregateHtml -match 'BitLocker C: protection \(devices with known status\)</td>\s*<td>1 of 2' -and
+        -not $aggregateHtml.Contains('Test endpoint')) 'SkipDeviceList must retain counts and omit device names from the suppressed previews.'
+    $aggregateRules = @(Import-Csv -LiteralPath (Join-Path $aggregateRun '05_CollectionRules.csv') -Delimiter ';')
+    Assert ($aggregateRules.Count -eq 1 -and $aggregateRules[0].RuleType -eq 'Query') 'SkipDeviceList must omit direct device membership rules.'
 
     $testState.DeviceFailure = $true
     $failedRun = Invoke-TestInventory -Tag 'Failure' -NoZip
@@ -275,13 +374,13 @@ try {
     }
     Assert $siteRejected 'An existing drive that reports a different site must be rejected.'
     Assert (-not $testState.AtSiteDrive) 'A site mismatch must restore the original location.'
-    Assert ($testState.DeviceQueries -eq 3) 'A provider or site mismatch must stop before any inventory queries.'
+    Assert ($testState.DeviceQueries -eq 4) 'A provider or site mismatch must stop before any inventory queries.'
     Assert ($testState.DriveChanges -eq 0) 'The script changed an existing CMSite drive.'
     Assert ($testState.QueryLimitChanges -eq 0) 'The script changed the ConfigMgr query limit.'
-    Assert ($testState.CimComputers.Count -eq 3 -and @($testState.CimComputers | Where-Object { $_ -ne $testState.Provider }).Count -eq 0) 'CIM must use only the verified provider.'
+    Assert ($testState.CimComputers.Count -eq 4 -and @($testState.CimComputers | Where-Object { $_ -ne $testState.Provider }).Count -eq 0) 'CIM must use only the verified provider.'
     Assert ($testState.CimNamespaces.Count -gt 0 -and @($testState.CimNamespaces | Where-Object { $_ -ne 'root\SMS\site_P01' }).Count -eq 0) 'CIM queries must use only the selected site namespace.'
-    Assert ($testState.SessionsRemoved -eq 3) 'The script must remove each synthetic CIM session it opened.'
-    Write-Output 'PASS: CM inventory redaction, section status, device metrics, rerun isolation, provider validation and cleanup.'
+    Assert ($testState.SessionsRemoved -eq 4) 'The script must remove each synthetic CIM session it opened.'
+    Write-Output 'PASS: CM inventory HTML, CI settings, Exploit Guard, device output controls, redaction, rerun isolation and provider validation.'
 } finally {
     Microsoft.PowerShell.Management\Set-Location -LiteralPath $originalLocation.Path
     $resolvedTemp = (Resolve-Path -LiteralPath $tempRoot).ProviderPath.TrimEnd('\')

@@ -4,7 +4,8 @@
 
 .DESCRIPTION
     Exports selected inventory fields to CSV (semicolon-delimited, UTF-8 with BOM for Excel), an HTML
-    summary and a ZIP. Use -IncludeSensitiveData to export raw XML, scripts and detailed text fields.
+    report with a preview for each inventory section, and a ZIP. Use -IncludeSensitiveData to export
+    raw XML, scripts and detailed text fields to separate files.
 
     Areas covered:
       01 Site infrastructure  - sites, versions/updates, site system roles, component/system status,
@@ -51,7 +52,8 @@
     Skips the slow per-object parsing (deployment types, CI settings, TS steps, client setting values).
 
 .PARAMETER SkipDeviceList
-    Does not write the full device list CSV. Device queries, summaries and other per-device exports still run.
+    Omits device, BitLocker and co-management row exports, direct collection membership rules, and
+    detailed local administrator inventory. The queries needed for aggregate counts still run.
 
 .PARAMETER NoZip
     Does not create a ZIP of the output folder.
@@ -59,6 +61,10 @@
 .PARAMETER IncludeSensitiveData
     Also exports raw XML, script bodies, command lines, collection variable values and other detailed
     text. XML masking is best effort. Treat this output as sensitive and review it before sharing.
+
+.PARAMETER ExploitGuardPolicyName
+    One or more exact policy names from the Exploit Guard console view. Use when policy metadata does
+    not identify a policy as Exploit Guard.
 
 .EXAMPLE
     .\Invoke-CMInventory.ps1
@@ -85,7 +91,8 @@ param(
     [switch]$SkipDetails,
     [switch]$SkipDeviceList,
     [switch]$NoZip,
-    [switch]$IncludeSensitiveData
+    [switch]$IncludeSensitiveData,
+    [string[]]$ExploitGuardPolicyName = @()
 )
 
 $ErrorActionPreference = 'Stop'
@@ -110,6 +117,7 @@ $CsvEncoding = if ($PSVersionTable.PSVersion.Major -ge 6) { 'utf8BOM' } else { '
 
 $script:Summary    = New-Object System.Collections.Generic.List[object]
 $script:SectionStatus = @{}
+$script:HtmlExports = @{}
 $script:TextCorpus = New-Object System.Collections.Generic.List[object]
 $script:Kpi        = [ordered]@{}
 $script:DeviceMap  = @{}
@@ -154,8 +162,10 @@ function Save-RawText {
 
 function Get-ReportError {
     param([System.Management.Automation.ErrorRecord]$Record)
-    if ($IncludeSensitiveData) { return $Record.Exception.Message }
-    $Record.Exception.GetType().Name
+    $description = if ($IncludeSensitiveData) { $Record.Exception.Message } else { $Record.Exception.GetType().Name }
+    $lineNumber = $Record.InvocationInfo.ScriptLineNumber
+    if ($lineNumber -gt 0) { return '{0} (line {1})' -f $description, $lineNumber }
+    $description
 }
 
 function Add-Corpus {
@@ -227,7 +237,7 @@ $ReportFields = @{
     '11_BaselineDeployments' = 'AssignmentName AssignmentID CollectionName TargetCollectionID ApplyToSubTargets Remediate Start Enabled'
     '12_AntimalwarePolicies' = 'Name SettingsID Priority AssignmentCount DateModified'
     '12_FirewallPolicies' = 'LocalizedDisplayName CI_ID ModelName IsAssigned IsEnabled DateLastModified'
-    '12_ExploitGuardPolicies' = 'LocalizedDisplayName CI_ID ModelName IsAssigned IsEnabled DateLastModified'
+    '12_ExploitGuardPolicies' = 'LocalizedDisplayName CI_ID ModelName IsAssigned IsEnabled MatchEvidence DateLastModified'
     '12_AllConfigurationPolicies' = 'Name CI_ID ModelName Categories IsAssigned IsEnabled IsExpired DateCreated DateLastModified'
     '13_BitLockerPolicies' = 'Name CI_ID IsAssigned Modified'
     '13_BitLockerVolumeStatus' = 'Device ResourceID DriveLetter ProtectionStatus'
@@ -239,6 +249,32 @@ $ReportFields = @{
     '16_RunScripts' = 'Name ScriptGuid ApprovalState LastUpdate'
     '17_LocalAdmin_Traces' = 'Source Object Field Match'
     '17_HardwareInventoryClasses' = 'ClassName PossibleLocalAdminData RowsExported'
+}
+
+$HtmlPreviewLimit = 8
+$HtmlPreviewLayout = @{
+    '01_ComponentStatus' = @{
+        Columns = 'MachineName ComponentName Status State Errors Warnings LastContacted'
+        SortBy = 'Errors', 'Warnings'
+        Counts = [ordered]@{ Errors = 'components with errors'; Warnings = 'with warnings' }
+        Note = 'Most errors and warnings first.'
+    }
+    '01_ContentDistributionStatus' = @{
+        Columns = 'SoftwareName PackageID Targeted NumberSuccess NumberInProgress NumberErrors NumberUnknown'
+        SortBy = 'NumberErrors', 'NumberUnknown'
+        Counts = [ordered]@{ NumberErrors = 'items with distribution errors'; NumberUnknown = 'with unknown results' }
+        Note = 'Most errors and unknown results first.'
+    }
+    '03_Devices' = @{ Columns = 'Name IsClient IsActive ClientVersion DeviceOS DeviceOSBuild LastActiveTime' }
+    '05_Collections' = @{ Columns = 'Name CollectionID Type MemberCount LimitingCollection RefreshType'; SortBy = 'MemberCount'; Note = 'Largest collections first.' }
+    '06_Applications' = @{ Columns = 'Name Version Manufacturer Deployments DependentTS DependentDTs Unused' }
+    '07_Deployments' = @{
+        Columns = 'Software FeatureType Intent Collection Targeted Errors Unknown'
+        SortBy = 'Errors', 'Unknown'
+        Counts = [ordered]@{ Errors = 'deployments with errors'; Unknown = 'with unknown results' }
+        Note = 'Most errors and unknown results first.'
+    }
+    '14_CoManagementDeviceState' = @{ Columns = 'Device ResourceID CoManagementStatus MDMEnrolled ComgmtPolicyPresent WorkloadsDecoded' }
 }
 
 function Format-Value {
@@ -287,8 +323,86 @@ function Export-Data {
             $rows = @($rows | Select-Object -Property ($ReportFields[$Name] -split ' '))
         }
         $rows | Export-Csv -LiteralPath (Join-Path $RunFolder "$Name.csv") -NoTypeInformation -Delimiter $Delimiter -Encoding $CsvEncoding
+        $export = [pscustomobject]@{ Rows = $rows.Count; Preview = @(); Note = $null; Counts = @() }
+        $script:HtmlExports[$Name] = $export
+        if ($ReportFields.ContainsKey($Name)) {
+            try {
+                $fields = $ReportFields[$Name] -split ' '
+                $layout = $HtmlPreviewLayout[$Name]
+                $columns = if ($layout) { @($layout.Columns -split ' ' | Where-Object { $_ -in $fields }) }
+                           else { @($fields | Select-Object -First 7) }
+                $previewRows = if ($layout.SortBy) { $rows | Sort-Object -Property $layout.SortBy -Descending | Select-Object -First $HtmlPreviewLimit }
+                               else { $rows | Select-Object -First $HtmlPreviewLimit }
+                $export.Note = $layout.Note
+                if ($layout.Counts) {
+                    $export.Counts = @(foreach ($metric in $layout.Counts.GetEnumerator()) {
+                        $count = @($rows | Where-Object -Property $metric.Key -GT 0).Count
+                        '{0} {1}' -f $count, $metric.Value
+                    })
+                }
+                $export.Preview = @(foreach ($row in $previewRows) {
+                    $cells = [ordered]@{}
+                    foreach ($column in $columns) {
+                        $value = Format-Value $row.$column
+                        if ($value -is [string] -and $value.Length -gt 180) { $value = $value.Substring(0, 177) + '...' }
+                        $cells[$column] = $value
+                    }
+                    [pscustomobject]$cells
+                })
+            }
+            catch { Add-SectionIssue ('Could not build HTML preview ({0})' -f $_.Exception.GetType().Name) }
+        }
     }
     $rows.Count
+}
+
+function ConvertTo-InventoryAreaHtml {
+    param([Parameter(Mandatory)]$Sections)
+
+    $areas = $Sections | Group-Object -Property Area | Sort-Object { $_.Group[0].Section }
+    $html = foreach ($area in $areas) {
+        $firstSection = $area.Group[0].Section
+        $areaNumber = $firstSection.Split('_')[0]
+        $areaId = 'area-' + $areaNumber
+        $areaTitle = [Net.WebUtility]::HtmlEncode($area.Name)
+        $areaStats = @($area.Group | Group-Object -Property Status | ForEach-Object { '{0} {1}' -f $_.Count, $_.Name.ToLowerInvariant() }) -join ', '
+        "<details id=`"$areaId`" class=`"inventory-area`">"
+        "<summary><strong>$areaTitle</strong> <span class=`"muted`">$areaStats</span></summary>"
+        foreach ($section in $area.Group) {
+            $sectionName = $section.Section
+            $label = ($sectionName -replace '^\d+_', '' -replace '(?<=[a-z0-9])(?=[A-Z])', ' ' -replace '_', ' ')
+            $statusClass = $section.Status.ToLowerInvariant() -replace '\s+', '-'
+            $export = $script:HtmlExports[$sectionName]
+            "<section class=`"inventory-section`" id=`"section-$sectionName`">"
+            "<h3>$label <span class=`"status $statusClass`">$($section.Status)</span></h3>"
+            $info = @(
+                if ($null -ne $section.Rows) { '{0} rows' -f $section.Rows }
+                if ($export) { $export.Counts }
+                if ($section.Issues) { '{0} collection issues. See the run log for details.' -f $section.Issues }
+                elseif ($section.Detail) { [Net.WebUtility]::HtmlEncode($section.Detail) }
+                if ($export) { '<a href="{0}">Open CSV</a>' -f [uri]::EscapeDataString("$sectionName.csv") }
+            )
+            if ($info.Count) { '<p class="muted">{0}</p>' -f ($info -join ' &middot; ') }
+            if ($export -and $export.Preview.Count) {
+                $previewNote = if ($export.Preview.Count -lt $export.Rows) { 'Showing first {0} of {1} rows.' -f $export.Preview.Count, $export.Rows }
+                $notes = @($previewNote, $export.Note) | Where-Object { $_ }
+                if ($notes) { '<p class="muted">{0}</p>' -f ($notes -join ' ') }
+                '<div class="table-scroll">'
+                $export.Preview | ConvertTo-Html -Fragment
+                '</div>'
+            }
+            '</section>'
+        }
+        if ($areaNumber -eq '17') {
+            foreach ($name in ($script:HtmlExports.Keys | Where-Object { $_ -like '17_LocalAdminData_*' } | Sort-Object)) {
+                $fileName = [uri]::EscapeDataString("$name.csv")
+                $label = [Net.WebUtility]::HtmlEncode(($name -replace '^17_LocalAdminData_', ''))
+                '<p class="inventory-section"><a href="{0}">{1}</a> &middot; {2} rows &middot; sensitive CSV</p>' -f $fileName, $label, $script:HtmlExports[$name].Rows
+            }
+        }
+        '</details>'
+    }
+    $html -join "`n"
 }
 
 function Add-SectionIssue {
@@ -354,7 +468,7 @@ function Invoke-Section {
     }
     $detailText = if ($sectionIssues.Count) { (@($sectionIssues | Select-Object -Unique -First 3) -join ' | ') }
                   elseif ($status -eq 'No results') { $EmptyDetail }
-                  elseif ($SuppressCsv) { 'CSV suppressed by -SkipDeviceList' }
+                  elseif ($SuppressCsv) { 'Per-device CSV suppressed by -SkipDeviceList' }
     $script:SectionStatus[$Name] = $status
     $script:Summary.Add([pscustomobject]@{ Area = $Area; Section = $Name; Rows = $count; Status = $status; Issues = $sectionIssues.Count; Detail = $detailText; Seconds = [int]$sw.Elapsed.TotalSeconds })
 }
@@ -371,7 +485,8 @@ function Get-XmlText {
     param($Node, [string]$XPath)
     if (-not $Node) { return $null }
     $n = $Node.SelectSingleNode($XPath)
-    if ($n) { $n.InnerText.Trim() }
+    if ($n -is [System.Xml.XmlAttribute]) { return ([string]$n.Value).Trim() }
+    if ($n) { ([string]$n.InnerText).Trim() }
 }
 
 function Get-XmlTexts {
@@ -735,6 +850,7 @@ Invoke-Section -Area $A -Name '05_CollectionRules' -RequiresSection '05_Collecti
                 '*ExcludeColl*' { 'Exclude' }
                 default         { $cls }
             }
+            if ($SkipDeviceList -and ($kind -eq 'Direct' -or $null -ne $r.ResourceID)) { continue }
             [pscustomobject]@{
                 Collection   = $c.Name
                 CollectionID = $c.CollectionID
@@ -1066,49 +1182,56 @@ Invoke-Section -Area $A -Name '11_ConfigurationItems' -RequiredCmdlets 'Get-CMCo
         @{n = 'DateCreated'; e = { Format-Value $_.DateCreated } }, @{n = 'DateLastModified'; e = { Format-Value $_.DateLastModified } }
 }
 Invoke-Section -Area $A -Name '11_ConfigurationItemSettings' -Detail -RequiresSection '11_ConfigurationItems' -RequiredCmdlets 'Get-CMConfigurationItem' -ScriptBlock {
-    foreach ($ci in @($script:CIs | Where-Object { $_.IsUserDefined -ne $false })) {
+    $getDefinition = Get-Command -Name Get-CMConfigurationItemXMLDefinition -ErrorAction SilentlyContinue
+    foreach ($ci in ($script:CIs | Where-Object { $_.IsUserDefined -ne $false })) {
+        $ciName = $ci.LocalizedDisplayName
         try {
-            $full = Get-CMConfigurationItem -Id $ci.CI_ID
-            if (-not $full.SDMPackageXML) { Add-SectionIssue ('Configuration item {0} has no XML' -f $ci.CI_ID); continue }
-            $x = [xml]$full.SDMPackageXML
+            $xmlText = if ($getDefinition) { Get-CMConfigurationItemXMLDefinition -Id $ci.CI_ID }
+                       else { (Get-CMConfigurationItem -Id $ci.CI_ID).SDMPackageXML }
+            if ([string]::IsNullOrWhiteSpace($xmlText)) { Add-SectionIssue ('Configuration item {0} has no XML' -f $ci.CI_ID); continue }
+            $x = [xml]$xmlText
+            $settings = $x.SelectNodes("//*[local-name()='Settings']//*[*[local-name()='Annotation']]")
+            $ruleCount = $x.SelectNodes("//*[local-name()='Rules']/*[local-name()='Rule']").Count
         }
         catch { Add-SectionIssue ('Configuration item {0} XML: {1}' -f $ci.CI_ID, (Get-ReportError $_)); continue }
-        $ciName = $ci.LocalizedDisplayName
-        [void](Save-RawText $RawXml ('CI_{0}_{1}.xml' -f $ci.CI_ID, (Get-SafeName $ciName)) $full.SDMPackageXML)
-        $ruleCount = @($x.SelectNodes("//*[local-name()='Rules']/*[local-name()='Rule']")).Count
+        try { [void](Save-RawText $RawXml ('CI_{0}_{1}.xml' -f $ci.CI_ID, (Get-SafeName $ciName)) $xmlText) }
+        catch { Add-SectionIssue ('Configuration item {0} XML export: {1}' -f $ci.CI_ID, (Get-ReportError $_)) }
         $settingIndex = 0
-        foreach ($s in @($x.SelectNodes("//*[local-name()='Settings']//*[*[local-name()='Annotation']]"))) {
+        foreach ($s in $settings) {
             $settingIndex++
-            $sName = Get-XmlText $s "./*[local-name()='Annotation']/*[local-name()='DisplayName']/@Text"
-            if (-not $sName) { $sName = Get-XmlText $s "./*[local-name()='Annotation']/*[local-name()='DisplayName']" }
-            $disc = Get-XmlText $s ".//*[local-name()='DiscoveryScriptBody']"
-            $rem  = Get-XmlText $s ".//*[local-name()='RemediationScriptBody']"
-            $sType = $s.SelectSingleNode(".//*[local-name()='DiscoveryScriptBody']/@ScriptType")
-            $ext = Get-ScriptExtension $(if ($sType) { $sType.Value } else { 'PowerShell' })
-            $files = @()
-            if ($disc) {
-                $f = 'CI_{0}_{1}_{2}_Discovery{3}' -f $ci.CI_ID, $settingIndex, (Get-SafeName $sName 40), $ext
-                if (Save-RawText $RawScripts $f $disc) { $files += $f }
-                Add-Corpus 'ConfigurationItem' "$ciName / $sName" 'DiscoveryScript' $disc
+            try {
+                $sName = Get-XmlText $s "./*[local-name()='Annotation']/*[local-name()='DisplayName']/@Text"
+                if (-not $sName) { $sName = Get-XmlText $s "./*[local-name()='Annotation']/*[local-name()='DisplayName']" }
+                $disc = Get-XmlText $s ".//*[local-name()='DiscoveryScriptBody']"
+                $rem = Get-XmlText $s ".//*[local-name()='RemediationScriptBody']"
+                $sType = Get-XmlText $s ".//*[local-name()='DiscoveryScriptBody']/@ScriptType"
+                $ext = Get-ScriptExtension $(if ($sType) { $sType } else { 'PowerShell' })
+                $files = @()
+                if ($disc) {
+                    $f = 'CI_{0}_{1}_{2}_Discovery{3}' -f $ci.CI_ID, $settingIndex, (Get-SafeName $sName 40), $ext
+                    if (Save-RawText $RawScripts $f $disc) { $files += $f }
+                    Add-Corpus 'ConfigurationItem' "$ciName / $sName" 'DiscoveryScript' $disc
+                }
+                if ($rem) {
+                    $f = 'CI_{0}_{1}_{2}_Remediation{3}' -f $ci.CI_ID, $settingIndex, (Get-SafeName $sName 40), $ext
+                    if (Save-RawText $RawScripts $f $rem) { $files += $f }
+                    Add-Corpus 'ConfigurationItem' "$ciName / $sName" 'RemediationScript' $rem
+                }
+                Add-Corpus 'ConfigurationItem' $ciName 'Setting' ('{0} {1}' -f $sName, $s.InnerText)
+                [pscustomobject]@{
+                    ConfigurationItem = $ciName
+                    CI_ID = $ci.CI_ID
+                    Setting = $sName
+                    SettingType = $s.LocalName
+                    DataType = $s.GetAttribute('DataType')
+                    HasDiscoveryScript = [bool]$disc
+                    HasRemediationScript = [bool]$rem
+                    Location = Get-XmlTexts $s ".//*[local-name()='Key' or local-name()='ValueName' or local-name()='Path' or local-name()='Filter' or local-name()='Query' or local-name()='Namespace' or local-name()='Class' or local-name()='Property']" ' \ '
+                    Scripts = $files -join ' | '
+                    RulesInCI = $ruleCount
+                }
             }
-            if ($rem) {
-                $f = 'CI_{0}_{1}_{2}_Remediation{3}' -f $ci.CI_ID, $settingIndex, (Get-SafeName $sName 40), $ext
-                if (Save-RawText $RawScripts $f $rem) { $files += $f }
-                Add-Corpus 'ConfigurationItem' "$ciName / $sName" 'RemediationScript' $rem
-            }
-            Add-Corpus 'ConfigurationItem' $ciName 'Setting' ('{0} {1}' -f $sName, $s.InnerText)
-            [pscustomobject]@{
-                ConfigurationItem = $ciName
-                CI_ID             = $ci.CI_ID
-                Setting           = $sName
-                SettingType       = $s.LocalName
-                DataType          = $s.GetAttribute('DataType')
-                HasDiscoveryScript = [bool]$disc
-                HasRemediationScript = [bool]$rem
-                Location          = Get-XmlTexts $s ".//*[local-name()='Key' or local-name()='ValueName' or local-name()='Path' or local-name()='Filter' or local-name()='Query' or local-name()='Namespace' or local-name()='Class' or local-name()='Property']" ' \ '
-                Scripts           = ($files -join ' | ')
-                RulesInCI         = $ruleCount
-            }
+            catch { Add-SectionIssue ('Configuration item {0}, setting {1}: {2}' -f $ci.CI_ID, $settingIndex, (Get-ReportError $_)) }
         }
     }
 }
@@ -1133,17 +1256,46 @@ Invoke-Section -Area $A -Name '12_FirewallPolicies' -RequiredCmdlets 'Get-CMWind
         $_ | ConvertTo-FlatObject
     }
 }
-Invoke-Section -Area $A -Name '12_ExploitGuardPolicies' -RequiredCmdlets 'Get-CMWindowsDefenderExploitGuardPolicy' -ScriptBlock {
-    Get-CMWindowsDefenderExploitGuardPolicy | ForEach-Object {
-        [void](Save-RawText $RawXml ('ExploitGuard_{0}_{1}.xml' -f $_.CI_ID, (Get-SafeName $_.LocalizedDisplayName)) $_.SDMPackageXML)
-        $_ | ConvertTo-FlatObject
-    }
-}
-Invoke-Section -Area $A -Name '12_AllConfigurationPolicies' -RequiresCim -ScriptBlock {
-    # Catch-all for policy-type objects (BitLocker, firewall, ASR, WDAC, Defender ATP, co-management, etc.)
-    Get-SmsInstance -ClassName 'SMS_ConfigurationPolicy' -Filter 'IsLatest=1' |
+$configurationPolicyCommand = Get-Command -Name Get-CMConfigurationPolicy -ErrorAction SilentlyContinue
+$script:ConfigurationPolicies = @()
+Invoke-Section -Area $A -Name '12_AllConfigurationPolicies' -RequiresCim:(-not $configurationPolicyCommand) -ScriptBlock {
+    $script:ConfigurationPolicies = @(if ($configurationPolicyCommand) { Get-CMConfigurationPolicy -Fast | Where-Object { $_.IsLatest -ne $false } }
+                                     else { Get-SmsInstance -ClassName 'SMS_ConfigurationPolicy' -Filter 'IsLatest=1' })
+    $script:ConfigurationPolicies |
         Select-Object @{n = 'Name'; e = { $_.LocalizedDisplayName } }, CI_ID, ModelName, @{n = 'Categories'; e = { Format-Value $_.LocalizedCategoryInstanceNames } },
             IsAssigned, IsEnabled, IsExpired, CreatedBy, LastModifiedBy, DateCreated, DateLastModified
+}
+Invoke-Section -Area $A -Name '12_ExploitGuardPolicies' -RequiresSection '12_AllConfigurationPolicies' `
+    -EmptyDetail 'No policy metadata matched Exploit Guard. If the console lists policies, pass their exact names with -ExploitGuardPolicyName.' -ScriptBlock {
+    $exploitGuardPattern = '(?i)Exploit[\s_-]*Guard'
+    $matchedNames = @{}
+    foreach ($policy in $script:ConfigurationPolicies) {
+        $policyName = [string]$policy.LocalizedDisplayName
+        $policyType = @($policy.CategoryInstance_UniqueIDs; $policy.LocalizedCategoryInstanceNames; $policy.ModelName) -join ' '
+        $matchEvidence = if ($policyName -in $ExploitGuardPolicyName) { 'Name supplied from console' }
+                         elseif ($policyType -match $exploitGuardPattern) { 'Exploit Guard category or model match' }
+                         elseif ($policyName -match $exploitGuardPattern) { 'Possible match by display name' }
+        if (-not $matchEvidence) { continue }
+        if ($policyName) { $matchedNames[$policyName] = $true }
+        if ($IncludeSensitiveData -and $configurationPolicyCommand) {
+            try {
+                $definition = Get-CMConfigurationPolicy -Id $policy.CI_ID
+                [void](Save-RawText $RawXml ('ExploitGuard_{0}_{1}.xml' -f $policy.CI_ID, (Get-SafeName $policyName)) $definition.SDMPackageXML)
+            }
+            catch { Add-SectionIssue ('Exploit Guard policy {0} XML: {1}' -f $policy.CI_ID, (Get-ReportError $_)) }
+        }
+        [pscustomobject]@{
+            LocalizedDisplayName = $policyName
+            CI_ID = $policy.CI_ID
+            ModelName = $policy.ModelName
+            IsAssigned = $policy.IsAssigned
+            IsEnabled = $policy.IsEnabled
+            MatchEvidence = $matchEvidence
+            DateLastModified = Format-Value $policy.DateLastModified
+        }
+    }
+    $missingNames = @($ExploitGuardPolicyName | Where-Object { -not $matchedNames.ContainsKey($_) })
+    if ($missingNames.Count) { Add-SectionIssue ('{0} supplied Exploit Guard policy names were not returned by the provider.' -f $missingNames.Count) }
 }
 #endregion
 
@@ -1168,7 +1320,7 @@ Invoke-Section -Area $A -Name '13_BitLockerPolicies' -RequiredCmdlets 'Get-CMBlm
 $script:Kpi['BitLocker C: protection (devices with known status)'] = 'Unknown'
 $script:Kpi['BitLocker C: devices with unknown status'] = 'Unknown'
 $script:Kpi['BitLocker C: known status coverage (visible All Systems records)'] = 'Unknown'
-Invoke-Section -Area $A -Name '13_BitLockerVolumeStatus' -RequiresCim -ScriptBlock {
+Invoke-Section -Area $A -Name '13_BitLockerVolumeStatus' -RequiresCim -SuppressCsv:$SkipDeviceList -ScriptBlock {
     $vols = @(Get-SmsInstance -ClassName 'SMS_G_System_ENCRYPTABLE_VOLUME' -Property 'ResourceID', 'DriveLetter', 'ProtectionStatus', 'PersistentVolumeID' | ForEach-Object {
         [pscustomobject]@{
             Device           = Get-DeviceName $_.ResourceID
@@ -1231,7 +1383,7 @@ Invoke-Section -Area $A -Name '14_CoManagementPolicy' -RequiredCmdlets 'Get-CMCo
 }
 $script:Kpi['Co-managed devices (reported state)'] = 'Unknown'
 $script:Kpi['Co-management devices with unknown state'] = 'Unknown'
-Invoke-Section -Area $A -Name '14_CoManagementDeviceState' -RequiresCim -ScriptBlock {
+Invoke-Section -Area $A -Name '14_CoManagementDeviceState' -RequiresCim -SuppressCsv:$SkipDeviceList -ScriptBlock {
     $states = @(Get-SmsInstance -ClassName 'SMS_Client_ComanagementState' | ForEach-Object {
         $row = $_ | ConvertTo-FlatObject
         $row | Add-Member -NotePropertyName Device -NotePropertyValue (Get-DeviceName $_.ResourceId) -Force
@@ -1373,7 +1525,7 @@ Invoke-Section -Area $A -Name '17_HardwareInventoryClasses' -RequiresCim -Script
     foreach ($cl in $classes) {
         $isAdmin = $cl.CimClassName -match $pattern
         $count = $null
-        if ($isAdmin -and $IncludeSensitiveData) {
+        if ($isAdmin -and $IncludeSensitiveData -and -not $SkipDeviceList) {
             try {
                 $rows = @(Get-SmsInstance -ClassName $cl.CimClassName | ForEach-Object {
                     $r = $_ | ConvertTo-FlatObject
@@ -1402,9 +1554,18 @@ finally {
 $script:Summary | Export-Csv -LiteralPath (Join-Path $RunFolder '00_Summary.csv') -NoTypeInformation -Delimiter $Delimiter -Encoding $CsvEncoding
 
 $kpiHtml = ($script:Kpi.GetEnumerator() | ForEach-Object { [pscustomobject]@{ Metric = $_.Key; Value = $_.Value } } | ConvertTo-Html -Fragment) -join "`n"
-$secHtml = ($script:Summary | ConvertTo-Html -Fragment) -join "`n"
-$css = 'body{font-family:Segoe UI,Arial,sans-serif;margin:24px;color:#222}h1{font-size:22px}h2{font-size:17px;margin-top:28px}' +
-       'table{border-collapse:collapse}th,td{border:1px solid #ccc;padding:4px 10px;font-size:13px;text-align:left;vertical-align:top}th{background:#f0f0f0}'
+$areaHtml = ConvertTo-InventoryAreaHtml $script:Summary
+$css = @'
+body{font-family:Segoe UI,Arial,sans-serif;max-width:76rem;margin:24px auto;padding:0 16px;color:#222}
+h1{font-size:24px}h2{font-size:18px;margin-top:28px}h3{font-size:15px;margin:0 0 6px}
+a{color:#175cad}.muted{color:#535d68;font-size:14px}.inventory-area{border:1px solid #ccd3db;border-radius:6px;margin:8px 0}
+.inventory-area>summary{cursor:pointer;padding:12px 14px;background:#f4f6f9}.inventory-area>summary .muted{margin-left:8px}
+.inventory-section{border-top:1px solid #e1e5ea;padding:12px 14px}.inventory-section p{margin:4px 0 10px}
+.status{display:inline-block;margin-left:6px;padding:2px 6px;border-radius:4px;background:#edf0f4;color:#344054;font-weight:600;font-size:12px}
+.status.ok{background:#def4e5;color:#165332}.status.partial{background:#fff1ce;color:#674100}.status.failed{background:#fde4e4;color:#831717}
+.table-scroll{overflow-x:auto}table{border-collapse:collapse}th,td{border:1px solid #ccd3db;padding:5px 9px;font-size:13px;text-align:left;vertical-align:top}
+th{background:#f0f3f6}td{overflow-wrap:anywhere}tbody tr:nth-child(even){background:#f8fafc}
+'@
 $htmlTag = [Net.WebUtility]::HtmlEncode($CustomerTag)
 $htmlSite = [Net.WebUtility]::HtmlEncode($SiteCode)
 $htmlProvider = if ($ProviderMachineName) { [Net.WebUtility]::HtmlEncode($ProviderMachineName) } else { 'Unverified' }
@@ -1412,15 +1573,17 @@ $exportNote = if ($IncludeSensitiveData) { 'Sensitive export is enabled. Raw XML
               else { 'The default export contains selected inventory fields. Review customer-specific details before sharing.' }
 $html = @"
 <!DOCTYPE html>
-<html><head><meta charset="utf-8"><title>CM inventory $htmlTag</title><style>$css</style></head>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>CM inventory $htmlTag</title><style>$css</style></head>
 <body>
 <h1>Configuration Manager inventory - $htmlTag</h1>
 <p>Site $htmlSite, SMS Provider $htmlProvider, run $(Get-Date -Format 'yyyy-MM-dd HH:mm'). Module version $($cmModule.Version).</p>
 <p>Counts reflect records returned to the caller. Compare coverage against the intended site scope before relying on totals.</p>
+<p><a href="#inventory-areas">Jump to inventory areas</a> &middot; <a href="00_Summary.csv">Section summary CSV</a> &middot; <a href="00_Log.txt">Run log</a></p>
 <h2>Key metrics</h2>
 $kpiHtml
-<h2>Sections</h2>
-$secHtml
+<h2 id="inventory-areas">Inventory areas</h2>
+<p>Expand an area to see collection status, total rows, and up to $HtmlPreviewLimit rows of selected fields per CSV. Open the linked CSV for the full results.</p>
+$areaHtml
 <p>$exportNote</p>
 </body></html>
 "@
