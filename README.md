@@ -25,6 +25,7 @@ Current instruments. Each occupies its own cell and carries its own briefing.
 | `Intune/New-IntuneWin32AppJson/` | The forge. A packaged application enters; a published, assigned artifact leaves. |
 | `Intune/Rename-IntunePolicies/` | The nomenclator. Imposes one naming order upon the tenant. |
 | `Intune/Remediations/` | The correctors. Detect the fault; excise the fault. Eleven matched pairs, each in its own cell, and a template for the next. |
+| `ConfigMgr/Invoke-CMInventory/` | The survey. Reads the Configuration Manager site without touching it — infrastructure, content, deployments, policy — and returns a folder of ledgers, raw payloads and a summary. |
 
 ## COLD STORAGE
 
