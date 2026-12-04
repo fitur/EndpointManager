@@ -3,8 +3,8 @@
     Read-only inventory of a Configuration Manager (MECM/SCCM) environment using the ConfigurationManager module.
 
 .DESCRIPTION
-    Exports one CSV per area (semicolon-delimited, UTF-8 with BOM for Excel), raw data for deeper
-    analysis (sanitized XML, detection/CI/Run Scripts bodies), an HTML summary and a ZIP of everything.
+    Exports selected inventory fields to CSV (semicolon-delimited, UTF-8 with BOM for Excel), an HTML
+    summary and a ZIP. Use -IncludeSensitiveData to export raw XML, scripts and detailed text fields.
 
     Areas covered:
       01 Site infrastructure  - sites, versions/updates, site system roles, component/system status,
@@ -30,18 +30,19 @@
       17 Local admins         - traces of local admin/LAPS management in CIs, apps, programs, TS steps and
                                 scripts, plus any hardware inventory classes for local group membership
 
-    The script only reads. Nothing is changed in the environment.
-    Passwords, Wi-Fi keys and BitLocker recovery keys are not exported. Script bodies are exported as-is:
-    review Raw\Scripts before sharing the ZIP outside the team.
+    Queries the site without changing its settings. Review reports before sharing: even the default
+    inventory contains customer-specific names and topology. Optional raw data can contain credentials.
 
 .PARAMETER SiteCode
-    Site code. Auto-detected from an existing CMSite drive if omitted.
+    Site code. Uses the current CMSite drive or the only existing CMSite drive if omitted.
 
 .PARAMETER ProviderMachineName
-    SMS Provider server. Auto-detected from the CMSite drive if omitted.
+    SMS Provider server. When omitted, uses the provider from the active CMSite connection. When supplied,
+    the connected provider must match. Specify it with -SiteCode to create a temporary CMSite drive.
 
 .PARAMETER OutputPath
-    Root folder for the output. A timestamped subfolder is created per run.
+    Root folder for the output. Each run creates a unique timestamped subfolder. Use an absolute filesystem
+    path if starting from a CMSite drive.
 
 .PARAMETER CustomerTag
     Prefix for the output folder and ZIP, e.g. a customer short code.
@@ -50,10 +51,14 @@
     Skips the slow per-object parsing (deployment types, CI settings, TS steps, client setting values).
 
 .PARAMETER SkipDeviceList
-    Does not write the full device list CSV (summaries are still produced).
+    Does not write the full device list CSV. Device queries, summaries and other per-device exports still run.
 
 .PARAMETER NoZip
     Does not create a ZIP of the output folder.
+
+.PARAMETER IncludeSensitiveData
+    Also exports raw XML, script bodies, command lines, collection variable values and other detailed
+    text. XML masking is best effort. Treat this output as sensitive and review it before sharing.
 
 .EXAMPLE
     .\Invoke-CMInventory.ps1
@@ -72,30 +77,39 @@
 #Requires -Version 5.1
 [CmdletBinding()]
 param(
-    [string]$SiteCode,
+    [ValidatePattern('^[A-Za-z0-9]{3}$')][string]$SiteCode,
     [string]$ProviderMachineName,
     [string]$OutputPath = (Join-Path -Path ([Environment]::GetFolderPath('Desktop')) -ChildPath 'CMInventory'),
-    [string]$CustomerTag = 'CM',
-    [string]$Delimiter = ';',
+    [ValidatePattern('^[A-Za-z0-9][A-Za-z0-9_.-]{0,59}$')][string]$CustomerTag = 'CM',
+    [char]$Delimiter = ';',
     [switch]$SkipDetails,
     [switch]$SkipDeviceList,
-    [switch]$NoZip
+    [switch]$NoZip,
+    [switch]$IncludeSensitiveData
 )
 
 $ErrorActionPreference = 'Stop'
-$global:CMPSSuppressFastNotUsedCheck = $true
+$CMPSSuppressFastNotUsedCheck = $true
 
 #region ---------- Output setup ----------
-$stamp      = Get-Date -Format 'yyyyMMdd-HHmm'
-$RunFolder  = Join-Path $OutputPath ('{0}-CMInventory-{1}' -f $CustomerTag, $stamp)
-$RawXml     = Join-Path $RunFolder 'Raw\Xml'
+$outputProvider = $null
+$outputDrive = $null
+$outputRoot = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputPath, [ref]$outputProvider, [ref]$outputDrive)
+if ($outputProvider.Name -ne 'FileSystem') { throw 'OutputPath must point to a filesystem directory. Use an absolute path from a CMSite drive.' }
+[IO.Directory]::CreateDirectory($outputRoot) | Out-Null
+$stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+$runId = [guid]::NewGuid().ToString('N')
+$RunFolder = Join-Path $outputRoot ('{0}-CMInventory-{1}-{2}' -f $CustomerTag, $stamp, $runId)
+if ([IO.Directory]::Exists($RunFolder)) { throw "Run folder already exists: $RunFolder" }
+[IO.Directory]::CreateDirectory($RunFolder) | Out-Null
+$RawXml = Join-Path $RunFolder 'Raw\Xml'
 $RawScripts = Join-Path $RunFolder 'Raw\Scripts'
-foreach ($d in @($RunFolder, $RawXml, $RawScripts)) { New-Item -ItemType Directory -Path $d -Force | Out-Null }
 
 $LogFile     = Join-Path $RunFolder '00_Log.txt'
 $CsvEncoding = if ($PSVersionTable.PSVersion.Major -ge 6) { 'utf8BOM' } else { 'UTF8' }
 
 $script:Summary    = New-Object System.Collections.Generic.List[object]
+$script:SectionStatus = @{}
 $script:TextCorpus = New-Object System.Collections.Generic.List[object]
 $script:Kpi        = [ordered]@{}
 $script:DeviceMap  = @{}
@@ -122,16 +136,26 @@ function Get-SafeName {
 function Protect-Secret {
     param([string]$Text)
     if (-not $Text) { return $Text }
-    $t = $Text -replace '(?is)(<keyMaterial>).*?(</keyMaterial>)', '$1***$2'
-    $t = $t -replace '(?is)(&lt;keyMaterial&gt;).*?(&lt;/keyMaterial&gt;)', '$1***$2'
-    $t = $t -replace '(?i)((?:password|pwd|secret)\w*\s*=\s*")[^"]*(")', '$1***$2'
-    $t
+    $name = '(?:[\w.-]+:)?[\w.-]*(?:keyMaterial|password|pwd|secret|recoveryKey|accessToken)[\w.-]*'
+    $text = $Text -replace "(?is)(<($name)(?=[\s>])[^>]*>).*?(</\2\s*>)", '$1***$3'
+    $text = $text -replace "(?is)(&lt;($name)(?=\s|&gt;).*?&gt;).*?(&lt;/\2\s*&gt;)", '$1***$3'
+    $text = $text -replace ('(?is)(?<![\w.:-])(' + $name + '\s*=\s*)(&quot;|&apos;)(?:(?!\2).)*\2'), '$1$2***$2'
+    $text -replace ('(?is)(?<![\w.:-])(' + $name + '\s*=\s*)("|'')(?:(?!\2).)*\2'), '$1$2***$2'
 }
 
 function Save-RawText {
     param([string]$Folder, [string]$FileName, [string]$Content)
-    if (-not $Content) { return }
+    if (-not $IncludeSensitiveData -or [string]::IsNullOrWhiteSpace($Content)) { return }
+    [IO.Directory]::CreateDirectory($Folder) | Out-Null
+    if ($FileName.EndsWith('.xml', [StringComparison]::OrdinalIgnoreCase)) { $Content = Protect-Secret $Content }
     Set-Content -LiteralPath (Join-Path $Folder $FileName) -Value $Content -Encoding UTF8
+    $true
+}
+
+function Get-ReportError {
+    param([System.Management.Automation.ErrorRecord]$Record)
+    if ($IncludeSensitiveData) { return $Record.Exception.Message }
+    $Record.Exception.GetType().Name
 }
 
 function Add-Corpus {
@@ -148,6 +172,74 @@ $script:SkipProps = @(
     'AutoRefresh', 'GlobalDisplayString', 'ParentResultObject', 'ImageProperty', 'PackageXML',
     'CimClass', 'CimInstanceProperties', 'CimSystemProperties', 'PSComputerName'
 )
+
+# Default exports use these columns even when a provider adds new properties. Free text,
+# variable values, command lines, account identifiers and raw payloads are opt-in.
+$ReportFields = @{
+    '01_Sites' = 'SiteCode SiteName ServerName Version BuildNumber ReportingSiteCode Type Status'
+    '01_SiteUpdates' = 'Name FullVersion State DateReleased PackageGuid'
+    '01_SiteSystemRoles' = 'SiteCode Server Role Type'
+    '01_SiteSystemStatus' = 'SiteCode Server Role Status PercentFree FreeKB TotalKB DownSince'
+    '01_ComponentStatus' = 'SiteCode MachineName ComponentName Status State Errors Warnings Infos LastContacted'
+    '01_SiteMaintenanceTasks' = 'ItemName SiteCode Enabled DaysOfWeek BeginTime EndTime LatestUpdateTime'
+    '01_DistributionPointGroups' = 'Name GroupID MemberCount ContentCount HasMember CreatedOn'
+    '01_ContentDistributionStatus' = 'SoftwareName PackageID ObjectTypeID Targeted NumberSuccess NumberInProgress NumberErrors NumberUnknown LastUpdateDate'
+    '01_Boundaries' = 'Name Type Value BoundaryId GroupCount SiteSystems CreatedOn'
+    '01_BoundaryGroups' = 'Name GroupID DefaultSiteCode MemberCount SiteSystemCount CreatedOn ModifiedOn'
+    '01_DiscoveryMethods' = 'Component SiteCode Property'
+    '01_Accounts' = 'SiteCode AccountID AccountUsage'
+    '01_CloudManagementGateway' = 'Name ServiceName SiteCode DeploymentStatus ServiceState'
+    '01_AzureServices' = 'Name ServiceName ServiceType ServiceID SiteCode'
+    '02_AdministrativeUsers' = 'IsGroup Roles SecurityScopes Collections CreatedDate'
+    '02_SecurityRoles' = 'RoleName RoleID IsBuiltIn NumberOfAdmins CopiedFromID LastModifiedDate'
+    '02_SecurityScopes' = 'CategoryName CategoryID IsBuiltIn NumberOfAdmins NumberOfObjects'
+    '03_Devices' = 'Name ResourceID IsClient IsActive ClientActiveStatus ClientVersion DeviceOS DeviceOSBuild Domain ADSiteName SiteCode IsVirtualMachine DeviceOwner LastActiveTime LastPolicyRequest LastDDR LastHardwareScan IsObsolete IsBlocked IsApproved ClientCertType'
+    '03_ClientVersionSummary' = 'ClientVersion Count'
+    '03_OSBuildSummary' = 'OS Build Count'
+    '04_ClientSettings' = 'Name SettingsID Priority Type Enabled Assignments DateModified'
+    '04_ClientSettingAssignments' = 'ClientSetting CollectionID CollectionName AssignmentID'
+    '04_ClientSettingValues' = 'ClientSetting Priority SettingType Key'
+    '05_Collections' = 'Name CollectionID Type BuiltIn MemberCount LimitingCollection LimitingCollectionID RefreshType MaintenanceWindows Variables IncludeExcludeCount FolderPath LastMemberChange LastRefresh'
+    '05_CollectionRules' = 'Collection CollectionID RuleType RuleName ResourceID IncludeID ExcludeID'
+    '05_MaintenanceWindows' = 'Collection CollectionID Name AppliesTo Enabled StartTime DurationMin UTC'
+    '05_CollectionVariables' = 'Collection Name IsMasked'
+    '06_Applications' = 'Name Version Manufacturer CI_ID DeploymentTypes Deployments DependentTS DependentDTs IsDeployed IsEnabled IsExpired IsSuperseded IsSuperseding Unused Categories FolderPath DateCreated DateLastModified'
+    '06_DeploymentTypes' = 'Application DeploymentType Technology Priority ExecutionContext RequiresLogOn UserInteraction PostInstallBehavior MaxExecuteTimeMin RunAs32Bit DetectionProvider MsiProductCode HasScriptDetection SupersedesCount'
+    '07_Deployments' = 'Software FeatureType Intent Collection CollectionID BroadTarget DeploymentTime Deadline Targeted Success InProgress Errors Unknown Other DeploymentID'
+    '08_Packages' = 'Name PackageID Version Manufacturer Language SourceDate LastRefresh ObjectPath'
+    '08_Programs' = 'Package PackageID Program DurationMin ProgramFlags'
+    '09_TaskSequences' = 'Name PackageID BootImageID TsEnabled ReferencesCount LastRefresh ObjectPath'
+    '09_TaskSequenceSteps' = 'TaskSequence Order Step Type Enabled ContinueOnError'
+    '09_BootImages' = 'Name PackageID Architecture ImageOSVersion EnableLabShell LastRefresh'
+    '09_OSImages' = 'Name PackageID Version ImageOSVersion Architecture LastRefresh'
+    '09_OSUpgradePackages' = 'Name PackageID Version ImageOSVersion'
+    '09_DriverPackages' = 'Name PackageID Version Manufacturer ObjectPath LastRefresh'
+    '10_SoftwareUpdateGroups' = 'Name CI_ID Updates IsDeployed IsExpired ContainsExpiredOrSuperseded DateCreated DateLastModified'
+    '10_AutomaticDeploymentRules' = 'Name Enabled CollectionID LastRunTime LastErrorCode LastErrorTime'
+    '10_SUDeploymentPackages' = 'Name PackageID PackageSize LastRefresh'
+    '10_SubscribedProductsAndClassifications' = 'Type Name'
+    '10_SUSyncStatus' = 'SiteCode WSUSServerName SyncCatalogVersion LastSyncState LastSyncStateTime LastSuccessfulSyncTime LastSyncErrorCode'
+    '10_WindowsServicingPlans' = 'Name AutoDeploymentID AutoDeploymentEnabled CollectionID LastRunTime LastErrorCode LastErrorTime'
+    '10_ThirdPartyUpdateCatalogs' = 'Name CatalogID Vendor IsEnabled IsSubscribed'
+    '11_ConfigurationItems' = 'Name CI_ID ModelName CIType_ID CIVersion IsUserDefined IsAssigned IsEnabled IsExpired ObjectPath DateCreated DateLastModified'
+    '11_ConfigurationItemSettings' = 'ConfigurationItem CI_ID Setting SettingType DataType HasDiscoveryScript HasRemediationScript RulesInCI'
+    '11_Baselines' = 'Name CI_ID CIVersion IsAssigned IsEnabled ObjectPath DateLastModified'
+    '11_BaselineDeployments' = 'AssignmentName AssignmentID CollectionName TargetCollectionID ApplyToSubTargets Remediate Start Enabled'
+    '12_AntimalwarePolicies' = 'Name SettingsID Priority AssignmentCount DateModified'
+    '12_FirewallPolicies' = 'LocalizedDisplayName CI_ID ModelName IsAssigned IsEnabled DateLastModified'
+    '12_ExploitGuardPolicies' = 'LocalizedDisplayName CI_ID ModelName IsAssigned IsEnabled DateLastModified'
+    '12_AllConfigurationPolicies' = 'Name CI_ID ModelName Categories IsAssigned IsEnabled IsExpired DateCreated DateLastModified'
+    '13_BitLockerPolicies' = 'Name CI_ID IsAssigned Modified'
+    '13_BitLockerVolumeStatus' = 'Device ResourceID DriveLetter ProtectionStatus'
+    '14_CoManagementPolicy' = 'Name CI_ID IsAssigned WorkloadValue WorkloadsToIntune Modified'
+    '14_CoManagementDeviceState' = 'Device ResourceID MachineId MDMEnrolled Authority ComgmtPolicyPresent MDMProvisioned CoManagementStatus ComgmtWorkloads WorkloadsDecoded'
+    '15_WiFiProfiles' = 'Name CI_ID IsAssigned SSID Authentication Encryption UseOneX ConnectionMode'
+    '15_VpnProfiles' = 'Name CI_ID IsAssigned Modified'
+    '15_CertificateAndOtherProfiles' = 'ProfileType Name CI_ID IsAssigned Modified'
+    '16_RunScripts' = 'Name ScriptGuid ApprovalState LastUpdate'
+    '17_LocalAdmin_Traces' = 'Source Object Field Match'
+    '17_HardwareInventoryClasses' = 'ClassName PossibleLocalAdminData RowsExported'
+}
 
 function Format-Value {
     param($Value)
@@ -190,9 +282,19 @@ function Export-Data {
     param([Parameter(Mandatory)][string]$Name, $Data)
     $rows = @($Data | Where-Object { $null -ne $_ })
     if ($rows.Count -gt 0) {
+        if (-not $IncludeSensitiveData) {
+            if (-not $ReportFields.ContainsKey($Name)) { throw "No default report fields were defined for $Name." }
+            $rows = @($rows | Select-Object -Property ($ReportFields[$Name] -split ' '))
+        }
         $rows | Export-Csv -LiteralPath (Join-Path $RunFolder "$Name.csv") -NoTypeInformation -Delimiter $Delimiter -Encoding $CsvEncoding
     }
     $rows.Count
+}
+
+function Add-SectionIssue {
+    param([string]$Message)
+    $sectionIssues.Add($Message)
+    Write-Log ('{0}: {1}' -f $sectionLogName, $Message) 'WARN'
 }
 
 function Invoke-Section {
@@ -201,51 +303,68 @@ function Invoke-Section {
         [Parameter(Mandatory)][string]$Name,
         [Parameter(Mandatory)][scriptblock]$ScriptBlock,
         [string[]]$RequiredCmdlets = @(),
+        [string[]]$OneOfCmdlets = @(),
+        [string[]]$RequiresSection = @(),
+        [string]$EmptyDetail,
         [switch]$RequiresCim,
+        [switch]$SuppressCsv,
         [switch]$Detail
     )
     $skipReason = $null
-    if ($Detail -and $SkipDetails) { $skipReason = 'Skipped (-SkipDetails)' }
-    elseif ($RequiresCim -and -not $script:Cim) { $skipReason = 'Skipped (no WMI session to SMS Provider)' }
+    if ($Detail -and $SkipDetails) { $skipReason = '-SkipDetails' }
+    elseif ($RequiresCim -and -not $script:Cim) { $skipReason = 'No WMI session to SMS Provider' }
     else {
         $missing = @($RequiredCmdlets | Where-Object { -not (Get-Command -Name $_ -ErrorAction SilentlyContinue) })
-        if ($missing.Count -gt 0) { $skipReason = 'Not in this CM version ({0})' -f ($missing -join ', ') }
+        if ($missing.Count -gt 0) { $skipReason = 'Cmdlet unavailable: {0}' -f ($missing -join ', ') }
+        if ($OneOfCmdlets.Count -and -not (Get-Command -Name $OneOfCmdlets -ErrorAction SilentlyContinue)) {
+            $skipReason = 'No supported cmdlet available: {0}' -f ($OneOfCmdlets -join ', ')
+        }
+        foreach ($source in $RequiresSection) {
+            if ($script:SectionStatus[$source] -notin @('OK', 'No results', 'Partial')) { $skipReason = "Source section unavailable: $source" }
+        }
     }
     if ($skipReason) {
         Write-Log ('{0}: {1}' -f $Name, $skipReason) 'WARN'
-        $script:Summary.Add([pscustomobject]@{ Area = $Area; Section = $Name; Rows = $null; Status = $skipReason; Seconds = 0 })
+        $status = if ($Detail -and $SkipDetails) { 'Skipped' } else { 'Unavailable' }
+        $script:SectionStatus[$Name] = $status
+        $script:Summary.Add([pscustomobject]@{ Area = $Area; Section = $Name; Rows = $null; Status = $status; Issues = 0; Detail = $skipReason; Seconds = 0 })
         return
     }
 
     Write-Log ('{0} ...' -f $Name)
     $sw = [Diagnostics.Stopwatch]::StartNew()
+    $sectionLogName = $Name
+    $sectionIssues = New-Object System.Collections.Generic.List[string]
+    foreach ($source in $RequiresSection) {
+        if ($script:SectionStatus[$source] -eq 'Partial') { Add-SectionIssue "Source section is partial: $source" }
+    }
     try {
         $data   = & $ScriptBlock
-        $count  = Export-Data -Name $Name -Data $data
-        $status = 'OK'
-        Write-Log ('{0}: {1} rows ({2} s)' -f $Name, $count, [int]$sw.Elapsed.TotalSeconds) 'OK'
+        $count = if ($SuppressCsv) { @($data | Where-Object { $null -ne $_ }).Count } else { Export-Data -Name $Name -Data $data }
+        $status = if ($sectionIssues.Count) { if ($count) { 'Partial' } else { 'Failed' } } elseif ($count) { 'OK' } else { 'No results' }
+        $level = if ($status -eq 'Failed') { 'ERROR' } elseif ($status -eq 'Partial') { 'WARN' } elseif ($status -eq 'OK') { 'OK' } else { 'INFO' }
+        Write-Log ('{0}: {1} ({2} rows, {3} s)' -f $Name, $status, $count, [int]$sw.Elapsed.TotalSeconds) $level
     }
     catch {
         $count  = $null
-        $status = 'Error: ' + $_.Exception.Message
-        Write-Log ('{0}: {1}' -f $Name, $_.Exception.Message) 'ERROR'
+        $status = 'Failed'
+        $message = Get-ReportError $_
+        $sectionIssues.Add($message)
+        Write-Log ('{0}: {1}' -f $Name, $message) 'ERROR'
     }
-    $script:Summary.Add([pscustomobject]@{ Area = $Area; Section = $Name; Rows = $count; Status = $status; Seconds = [int]$sw.Elapsed.TotalSeconds })
+    $detailText = if ($sectionIssues.Count) { (@($sectionIssues | Select-Object -Unique -First 3) -join ' | ') }
+                  elseif ($status -eq 'No results') { $EmptyDetail }
+                  elseif ($SuppressCsv) { 'CSV suppressed by -SkipDeviceList' }
+    $script:SectionStatus[$Name] = $status
+    $script:Summary.Add([pscustomobject]@{ Area = $Area; Section = $Name; Rows = $count; Status = $status; Issues = $sectionIssues.Count; Detail = $detailText; Seconds = [int]$sw.Elapsed.TotalSeconds })
 }
 
 function Get-SmsInstance {
-    param([Parameter(Mandatory)][string]$ClassName, [string]$Filter)
+    param([Parameter(Mandatory)][string]$ClassName, [string]$Filter, [string[]]$Property)
     $p = @{ CimSession = $script:Cim; Namespace = $script:Namespace; ClassName = $ClassName; ErrorAction = 'Stop' }
     if ($Filter) { $p.Filter = $Filter }
+    if ($Property) { $p.Property = $Property }
     Get-CimInstance @p
-}
-
-function Get-IfCmdlet {
-    # Runs a parameterless Get-CM* cmdlet if it exists in this CM version, otherwise returns nothing.
-    param([string]$Cmdlet, [hashtable]$Params = @{})
-    if (Get-Command -Name $Cmdlet -ErrorAction SilentlyContinue) {
-        try { & $Cmdlet @Params } catch { Write-Log ('{0}: {1}' -f $Cmdlet, $_.Exception.Message) 'WARN' }
-    }
 }
 
 function Get-XmlText {
@@ -282,7 +401,7 @@ function Get-ScriptExtension {
 
 function Get-DeviceName {
     param($ResourceId)
-    if ($null -ne $ResourceId -and $script:DeviceMap.ContainsKey([int]$ResourceId)) { $script:DeviceMap[[int]$ResourceId] } else { $null }
+    if ($null -ne $ResourceId) { $script:DeviceMap[[string]$ResourceId] }
 }
 
 # Lookup tables
@@ -299,9 +418,12 @@ $BitLockerStatus = @{ 0 = 'Protection off'; 1 = 'Protection on'; 2 = 'Unknown' }
 $CoMgmtWorkloads = [ordered]@{ 1 = 'Co-management enabled'; 2 = 'Compliance policies'; 4 = 'Resource access'; 8 = 'Device configuration'; 16 = 'Windows Update policies'; 32 = 'Endpoint Protection'; 64 = 'Client apps'; 128 = 'Office Click-to-Run apps' }
 function ConvertFrom-WorkloadFlag {
     param($Value)
-    if ($null -eq $Value -or "$Value" -notmatch '^\d+$') { return $null }
-    $v = [int64]$Value
-    (@($CoMgmtWorkloads.Keys | Where-Object { ($v -band $_) -eq $_ } | ForEach-Object { $CoMgmtWorkloads[$_] }) -join ', ')
+    $flags = 0L
+    if (-not [long]::TryParse([string]$Value, [ref]$flags) -or $flags -lt 0) { return }
+    $labels = foreach ($workload in $CoMgmtWorkloads.GetEnumerator()) {
+        if ($flags -band $workload.Key) { $workload.Value }
+    }
+    $labels -join ', '
 }
 
 $LocalAdminPattern = '(?i)(net(\.exe)?\s+localgroup|(Add|Remove|Get)-LocalGroupMember|\bAdministrators\b|Administrat\u00f6rer|S-1-5-32-544|\bLAPS\b|AdmPwd|LocalAdmin|Local\s+Admin|Restricted\s*Groups)'
@@ -309,7 +431,11 @@ $LocalAdminPattern = '(?i)(net(\.exe)?\s+localgroup|(Add|Remove|Get)-LocalGroupM
 
 #region ---------- Connect ----------
 Write-Log ('Output folder: {0}' -f $RunFolder)
+$OriginalLocation = Get-Location
+$createdDrive = $false
+$changedLocation = $false
 
+try {
 if (-not (Get-Module -Name ConfigurationManager)) {
     $modulePath = $null
     if ($env:SMS_ADMIN_UI_PATH) { $modulePath = Join-Path (Split-Path $env:SMS_ADMIN_UI_PATH -Parent) 'ConfigurationManager.psd1' }
@@ -319,33 +445,55 @@ if (-not (Get-Module -Name ConfigurationManager)) {
 $cmModule = Get-Module -Name ConfigurationManager
 Write-Log ('ConfigurationManager module {0} loaded' -f $cmModule.Version)
 
+if (-not $SiteCode -and $OriginalLocation.Provider.Name -eq 'CMSite') { $SiteCode = $OriginalLocation.Drive.Name }
 if (-not $SiteCode) {
-    $drv = Get-PSDrive -PSProvider CMSite -ErrorAction SilentlyContinue | Select-Object -First 1
-    if ($drv) { $SiteCode = $drv.Name }
+    $siteDrives = @(Get-PSDrive -PSProvider CMSite -ErrorAction SilentlyContinue)
+    if ($siteDrives.Count -gt 1) { throw 'Multiple CMSite drives are available. Specify -SiteCode.' }
+    if ($siteDrives.Count -eq 1) { $SiteCode = $siteDrives[0].Name }
 }
 if (-not $SiteCode) { throw 'No site code found. Run with -SiteCode and -ProviderMachineName.' }
 
-if (-not (Get-PSDrive -Name $SiteCode -PSProvider CMSite -ErrorAction SilentlyContinue)) {
-    if (-not $ProviderMachineName) { throw "No CMSite drive for $SiteCode. Run with -ProviderMachineName." }
-    New-PSDrive -Name $SiteCode -PSProvider CMSite -Root $ProviderMachineName -Scope Global | Out-Null
+$requestedProvider = ([string]$ProviderMachineName).Trim().TrimStart('\').TrimEnd('.')
+$siteDrive = Get-PSDrive -Name $SiteCode -PSProvider CMSite -ErrorAction SilentlyContinue
+if (-not $siteDrive) {
+    if (-not $requestedProvider) { throw "No CMSite drive for $SiteCode. Run with -ProviderMachineName." }
+    New-PSDrive -Name $SiteCode -PSProvider CMSite -Root $requestedProvider -Scope Script | Out-Null
+    $createdDrive = $true
 }
-if (-not $ProviderMachineName) { $ProviderMachineName = (Get-PSDrive -Name $SiteCode).Root }
-$script:Namespace = "root\SMS\site_$SiteCode"
+Set-Location -LiteralPath ('{0}:\' -f $SiteCode)
+$changedLocation = $true
 
+# The drive root can be a site server that redirected the SDK to a different machine.
+# Read the connected provider and use it for all CIM queries.
+$ProviderMachineName = $null
+$connectedSiteCode = $null
+$connectedProvider = $null
 try {
-    $script:Cim = New-CimSession -ComputerName $ProviderMachineName -SessionOption (New-CimSessionOption -Protocol Dcom) -ErrorAction Stop
-    Write-Log ('WMI session to SMS Provider {0} ({1})' -f $ProviderMachineName, $script:Namespace) 'OK'
+    $connection = Get-CMConnectionManager -ErrorAction Stop
+    $connectionValues = $connection.NamedValueDictionary
+    $connectedSiteCode = [string]$connectionValues['ConnectedSiteCode']
+    $connectedProvider = ([string]$connectionValues['ProviderMachineName']).Trim().TrimStart('\').TrimEnd('.')
 }
-catch {
-    Write-Log ('No WMI session to {0}: {1}. Status/inventory sections will be skipped.' -f $ProviderMachineName, $_.Exception.Message) 'WARN'
+catch { Write-Log ('Could not identify the connected SMS Provider: {0}' -f (Get-ReportError $_)) 'WARN' }
+if ($connectedSiteCode -and $connectedSiteCode -ne $SiteCode) {
+    throw "The CMSite connection reports site $connectedSiteCode but $SiteCode was requested. Inventory stopped."
 }
-
-$OriginalLocation = Get-Location
-Set-Location ('{0}:\' -f $SiteCode)
-Set-CMQueryResultMaximum -Maximum 100000
+if ($connectedSiteCode -eq $SiteCode) { $ProviderMachineName = $connectedProvider }
+if ($requestedProvider -and $requestedProvider -ne $ProviderMachineName) {
+    throw "The CMSite connection for $SiteCode could not be verified against -ProviderMachineName. Use the connected provider name or omit the parameter when reusing the drive."
+}
+if ($ProviderMachineName) {
+    $script:Namespace = "root\SMS\site_$SiteCode"
+    try {
+        $script:Cim = New-CimSession -ComputerName $ProviderMachineName -SessionOption (New-CimSessionOption -Protocol Dcom) -ErrorAction Stop
+        Write-Log ('WMI session to SMS Provider {0} ({1})' -f $ProviderMachineName, $script:Namespace) 'OK'
+    }
+    catch { Write-Log ('No WMI session to {0}: {1}' -f $ProviderMachineName, (Get-ReportError $_)) 'WARN' }
+} else {
+    Write-Log 'The connected SMS Provider could not be verified. CIM sections will be unavailable.' 'WARN'
+}
 #endregion
 
-try {
 #region ---------- 01 Site infrastructure ----------
 $A = 'Site'
 Invoke-Section -Area $A -Name '01_Sites' -RequiredCmdlets 'Get-CMSite' -ScriptBlock {
@@ -368,7 +516,8 @@ Invoke-Section -Area $A -Name '01_SiteSystemRoles' -RequiredCmdlets 'Get-CMSiteR
 }
 Invoke-Section -Area $A -Name '01_SiteSystemStatus' -RequiresCim -ScriptBlock {
     Get-SmsInstance -ClassName 'SMS_SiteSystemSummarizer' |
-        Select-Object SiteCode, @{n = 'Server'; e = { ($_.SiteSystem -replace '^\["Display=\\\\', '' -replace '\\"\].*$', '') } }, Role, Status, PercentFree, BytesTotal, BytesFree, DownSince
+        Select-Object SiteCode, @{n = 'Server'; e = { ($_.SiteSystem -replace '^\["Display=\\\\', '' -replace '\\"\].*$', '') } }, Role, Status, PercentFree,
+            @{n = 'TotalKB'; e = { if ($_.BytesTotal -ge 0) { $_.BytesTotal } } }, @{n = 'FreeKB'; e = { if ($_.BytesFree -ge 0) { $_.BytesFree } } }, DownSince
 }
 Invoke-Section -Area $A -Name '01_ComponentStatus' -RequiresCim -ScriptBlock {
     Get-SmsInstance -ClassName 'SMS_ComponentSummarizer' -Filter "TallyInterval='0001128000100008'" |
@@ -451,34 +600,49 @@ Invoke-Section -Area $A -Name '02_SecurityScopes' -RequiredCmdlets 'Get-CMSecuri
 
 #region ---------- 03 Devices ----------
 $A = 'Devices'
-Write-Log '03_Devices: reading device list (used by later sections) ...'
 $script:Devices = @()
-try {
+$script:OsBuilds = @{}
+Invoke-Section -Area $A -Name '03_Devices' -RequiredCmdlets 'Get-CMDevice' -SuppressCsv:$SkipDeviceList `
+    -EmptyDetail 'No visible All Systems records. Check collection access before interpreting counts.' -ScriptBlock {
     $script:Devices = @(Get-CMDevice -Fast)
-    foreach ($d in $script:Devices) { if ($null -ne $d.ResourceID) { $script:DeviceMap[[int]$d.ResourceID] = $d.Name } }
+    foreach ($device in $script:Devices) {
+        if ($null -ne $device.ResourceID) { $script:DeviceMap[[string]$device.ResourceID] = $device.Name }
+    }
+    if ($script:Devices.Count -and $script:Cim) {
+        try {
+            foreach ($os in Get-SmsInstance -ClassName 'SMS_G_System_OPERATING_SYSTEM' -Property 'ResourceID', 'BuildNumber') {
+                if ($null -ne $os.ResourceID -and $os.BuildNumber) { $script:OsBuilds[[string]$os.ResourceID] = $os.BuildNumber }
+            }
+        }
+        catch { Add-SectionIssue ('OS hardware inventory query failed ({0})' -f (Get-ReportError $_)) }
+    }
+    $script:Devices | Select-Object Name, ResourceID, IsClient, IsActive, ClientActiveStatus, ClientVersion, DeviceOS,
+        @{n = 'DeviceOSBuild'; e = { $script:OsBuilds[[string]$_.ResourceID] } }, Domain, ADSiteName, SiteCode,
+        IsVirtualMachine, UserName, DeviceOwner, @{n = 'LastActiveTime'; e = { Format-Value $_.LastActiveTime } },
+        @{n = 'LastPolicyRequest'; e = { Format-Value $_.LastPolicyRequest } },
+        @{n = 'LastDDR'; e = { Format-Value $_.LastDDR } }, @{n = 'LastHardwareScan'; e = { Format-Value $_.LastHardwareScan } },
+        IsObsolete, IsBlocked, IsApproved, ClientCertType
 }
-catch { Write-Log ('Get-CMDevice: {0}' -f $_.Exception.Message) 'ERROR' }
 
 $clients = @($script:Devices | Where-Object { $_.IsClient })
-$script:Kpi['Devices (all records)'] = $script:Devices.Count
-$script:Kpi['Devices with client']   = $clients.Count
-$script:Kpi['Active clients']        = @($clients | Where-Object { $_.ClientActiveStatus -eq 1 -or $_.IsActive }).Count
-$script:Kpi['Co-managed devices']    = @($script:Devices | Where-Object { $_.CoManaged }).Count
-
-if (-not $SkipDeviceList) {
-    Invoke-Section -Area $A -Name '03_Devices' -ScriptBlock {
-        $script:Devices | Select-Object Name, ResourceID, IsClient, IsActive, ClientActiveStatus, ClientVersion, DeviceOS, DeviceOSBuild,
-            Domain, ADSiteName, SiteCode, CoManaged, IsVirtualMachine, PrimaryUser, UserName, DeviceOwner,
-            @{n = 'LastActiveTime'; e = { Format-Value $_.LastActiveTime } }, @{n = 'LastPolicyRequest'; e = { Format-Value $_.LastPolicyRequest } },
-            @{n = 'LastDDR'; e = { Format-Value $_.LastDDR } }, @{n = 'LastHardwareScan'; e = { Format-Value $_.LastHardwareScan } },
-            IsObsolete, IsBlocked, IsApproved, ClientCertType
-    }
+$script:Kpi['Devices (visible All Systems records)'] = 'Unknown'
+$script:Kpi['Devices with client'] = 'Unknown'
+$script:Kpi['Active clients'] = 'Unknown'
+if ($script:Devices.Count -and $script:SectionStatus['03_Devices'] -in @('OK', 'Partial')) {
+    $script:Kpi['Devices (visible All Systems records)'] = $script:Devices.Count
+    $script:Kpi['Devices with client'] = $clients.Count
+    $script:Kpi['Active clients'] = @($clients | Where-Object { $_.ClientActiveStatus -eq 1 -or $_.IsActive }).Count
 }
-Invoke-Section -Area $A -Name '03_ClientVersionSummary' -ScriptBlock {
+Invoke-Section -Area $A -Name '03_ClientVersionSummary' -RequiresSection '03_Devices' -ScriptBlock {
     $clients | Group-Object ClientVersion | Sort-Object Count -Descending | Select-Object @{n = 'ClientVersion'; e = { $_.Name } }, Count
 }
-Invoke-Section -Area $A -Name '03_OSBuildSummary' -ScriptBlock {
-    $script:Devices | Group-Object DeviceOS, DeviceOSBuild | Sort-Object Count -Descending | Select-Object @{n = 'OS / Build'; e = { $_.Name } }, Count
+Invoke-Section -Area $A -Name '03_OSBuildSummary' -RequiresSection '03_Devices' -RequiresCim -ScriptBlock {
+    $script:Devices | Select-Object @{n = 'OS'; e = { $_.DeviceOS } }, @{n = 'Build'; e = {
+        $build = $script:OsBuilds[[string]$_.ResourceID]
+        if ($build) { $build } else { 'Unknown' }
+    } } | Group-Object OS, Build | Sort-Object Count -Descending | ForEach-Object {
+        [pscustomobject]@{ OS = $_.Group[0].OS; Build = $_.Group[0].Build; Count = $_.Count }
+    }
 }
 #endregion
 
@@ -501,7 +665,7 @@ Invoke-Section -Area $A -Name '04_ClientSettings' -RequiredCmdlets 'Get-CMClient
         }
     }
 }
-Invoke-Section -Area $A -Name '04_ClientSettingAssignments' -RequiresCim -ScriptBlock {
+Invoke-Section -Area $A -Name '04_ClientSettingAssignments' -RequiresCim -RequiresSection '04_ClientSettings' -ScriptBlock {
     $names = @{}
     foreach ($cs in $script:ClientSettings) { $names["$($cs.SettingsID)"] = $cs.Name }
     Get-SmsInstance -ClassName 'SMS_ClientSettingsAssignment' | ForEach-Object {
@@ -509,17 +673,18 @@ Invoke-Section -Area $A -Name '04_ClientSettingAssignments' -RequiresCim -Script
             ClientSetting  = $names["$($_.ClientSettingsID)"]
             CollectionID   = $_.CollectionID
             CollectionName = $_.CollectionName
-            AssignmentID   = $_.AssignmentID
+            AssignmentID   = $_.UniqueID
         }
     }
 }
-Invoke-Section -Area $A -Name '04_ClientSettingValues' -Detail -RequiredCmdlets 'Get-CMClientSetting' -ScriptBlock {
+Invoke-Section -Area $A -Name '04_ClientSettingValues' -Detail -RequiresSection '04_ClientSettings' -RequiredCmdlets 'Get-CMClientSetting' -ScriptBlock {
     $pType = (Get-Command Get-CMClientSetting).Parameters['Setting'].ParameterType
     if ($pType.IsGenericType) { $pType = $pType.GetGenericArguments()[0] }
     $types = @([Enum]::GetNames($pType) | Where-Object { $_ -ne 'All' })
     foreach ($cs in $script:ClientSettings) {
         foreach ($t in $types) {
-            try { $r = Get-CMClientSetting -Name $cs.Name -Setting $t -ErrorAction Stop } catch { continue }
+            try { $r = Get-CMClientSetting -Id $cs.SettingsID -Setting $t -ErrorAction Stop }
+            catch { Add-SectionIssue ('Client setting {0}, type {1}: {2}' -f $cs.SettingsID, $t, (Get-ReportError $_)); continue }
             if ($null -eq $r) { continue }
             $pairs = if ($r -is [System.Collections.IDictionary]) { $r.GetEnumerator() | ForEach-Object { @{ K = "$($_.Key)"; V = $_.Value } } }
                      else { $r.PSObject.Properties | Where-Object { $script:SkipProps -notcontains $_.Name } | ForEach-Object { @{ K = $_.Name; V = $_.Value } } }
@@ -557,7 +722,7 @@ Invoke-Section -Area $A -Name '05_Collections' -RequiredCmdlets 'Get-CMCollectio
         }
     }
 }
-Invoke-Section -Area $A -Name '05_CollectionRules' -ScriptBlock {
+Invoke-Section -Area $A -Name '05_CollectionRules' -RequiresSection '05_Collections' -ScriptBlock {
     foreach ($c in $script:Collections) {
         foreach ($r in @($c.CollectionRules)) {
             if ($null -eq $r) { continue }
@@ -583,9 +748,11 @@ Invoke-Section -Area $A -Name '05_CollectionRules' -ScriptBlock {
         }
     }
 }
-Invoke-Section -Area $A -Name '05_MaintenanceWindows' -RequiredCmdlets 'Get-CMMaintenanceWindow' -ScriptBlock {
+Invoke-Section -Area $A -Name '05_MaintenanceWindows' -RequiresSection '05_Collections' -RequiredCmdlets 'Get-CMMaintenanceWindow' -ScriptBlock {
     foreach ($c in @($script:Collections | Where-Object { $_.ServiceWindowsCount -gt 0 })) {
-        foreach ($mw in @(Get-CMMaintenanceWindow -CollectionId $c.CollectionID)) {
+        try { $windows = @(Get-CMMaintenanceWindow -CollectionId $c.CollectionID) }
+        catch { Add-SectionIssue ('Maintenance windows for {0}: {1}' -f $c.CollectionID, (Get-ReportError $_)); continue }
+        foreach ($mw in $windows) {
             [pscustomobject]@{
                 Collection   = $c.Name
                 CollectionID = $c.CollectionID
@@ -600,13 +767,15 @@ Invoke-Section -Area $A -Name '05_MaintenanceWindows' -RequiredCmdlets 'Get-CMMa
         }
     }
 }
-Invoke-Section -Area $A -Name '05_CollectionVariables' -RequiredCmdlets 'Get-CMDeviceCollectionVariable' -ScriptBlock {
+Invoke-Section -Area $A -Name '05_CollectionVariables' -RequiresSection '05_Collections' -RequiredCmdlets 'Get-CMDeviceCollectionVariable' -ScriptBlock {
     foreach ($c in @($script:Collections | Where-Object { $_.CollectionVariablesCount -gt 0 })) {
-        foreach ($v in @(Get-CMDeviceCollectionVariable -CollectionId $c.CollectionID)) {
+        try { $variables = @(Get-CMDeviceCollectionVariable -CollectionId $c.CollectionID) }
+        catch { Add-SectionIssue ('Collection variables for {0}: {1}' -f $c.CollectionID, (Get-ReportError $_)); continue }
+        foreach ($v in $variables) {
             [pscustomobject]@{
                 Collection = $c.Name
                 Name       = $v.Name
-                Value      = $(if ($v.IsMasked) { '***' } else { $v.Value })
+                Value      = $(if ($v.IsMasked) { '***' } elseif ($IncludeSensitiveData) { $v.Value })
                 IsMasked   = $v.IsMasked
             }
         }
@@ -619,7 +788,7 @@ $A = 'Applications'
 $script:Apps = @()
 Invoke-Section -Area $A -Name '06_Applications' -RequiredCmdlets 'Get-CMApplication' -ScriptBlock {
     $script:Apps = @(Get-CMApplication -Fast | Where-Object { $_.IsLatest -ne $false })
-    $rows = $script:Apps | ForEach-Object {
+    $rows = @($script:Apps | ForEach-Object {
         [pscustomobject]@{
             Name             = $_.LocalizedDisplayName
             Version          = $_.SoftwareVersion
@@ -634,32 +803,40 @@ Invoke-Section -Area $A -Name '06_Applications' -RequiredCmdlets 'Get-CMApplicat
             IsExpired        = $_.IsExpired
             IsSuperseded     = $_.IsSuperseded
             IsSuperseding    = $_.IsSuperseding
-            Unused           = (-not $_.IsDeployed -and [int]$_.NumberOfDependentTS -eq 0 -and [int]$_.NumberOfDependentDTs -eq 0)
+            Unused           = $(if ($null -ne $_.IsDeployed -and $null -ne $_.NumberOfDependentTS -and $null -ne $_.NumberOfDependentDTs) {
+                -not $_.IsDeployed -and $_.NumberOfDependentTS -eq 0 -and $_.NumberOfDependentDTs -eq 0
+            })
             Categories       = Format-Value $_.LocalizedCategoryInstanceNames
             FolderPath       = $_.ObjectPath
             CreatedBy        = $_.CreatedBy
             DateCreated      = Format-Value $_.DateCreated
             DateLastModified = Format-Value $_.DateLastModified
         }
-    }
-    $script:Kpi['Applications'] = @($rows).Count
-    $script:Kpi['Applications unused (not deployed, no TS/DT dependency)'] = @($rows | Where-Object Unused).Count
+    })
+    $script:Kpi['Applications'] = $rows.Count
+    $script:Kpi['Application review candidates (no deployment or TS/DT dependency reported)'] = @($rows | Where-Object Unused).Count
+    $script:Kpi['Applications with unknown deployment or dependency data'] = @($rows | Where-Object { $null -eq $_.Unused }).Count
     $rows
 }
-Invoke-Section -Area $A -Name '06_DeploymentTypes' -Detail -RequiredCmdlets 'Get-CMDeploymentType' -ScriptBlock {
+Invoke-Section -Area $A -Name '06_DeploymentTypes' -Detail -RequiresSection '06_Applications' -RequiredCmdlets 'Get-CMDeploymentType' -ScriptBlock {
     $i = 0
     foreach ($app in $script:Apps) {
         $i++
         Write-Progress -Activity 'Deployment types' -Status $app.LocalizedDisplayName -PercentComplete (100 * $i / [math]::Max(1, $script:Apps.Count))
         try { $dts = @(Get-CMDeploymentType -InputObject $app) }
-        catch {
-            try { $dts = @(Get-CMDeploymentType -ApplicationName $app.LocalizedDisplayName) }
-            catch { Write-Log ('DT for {0}: {1}' -f $app.LocalizedDisplayName, $_.Exception.Message) 'WARN'; continue }
-        }
+        catch { Add-SectionIssue ('Deployment types for application {0}: {1}' -f $app.CI_ID, (Get-ReportError $_)); continue }
         foreach ($dt in $dts) {
             $obj = '{0} / {1}' -f $app.LocalizedDisplayName, $dt.LocalizedDisplayName
             $x = $null
-            try { $x = [xml]$dt.SDMPackageXML } catch { }
+            $xmlText = $null
+            try {
+                $xmlText = $dt.SDMPackageXML
+                if (-not $xmlText) { Add-SectionIssue ('Deployment type {0} has no XML' -f $dt.CI_ID) }
+                else { $x = [xml]$xmlText }
+            }
+            catch { Add-SectionIssue ('Deployment type {0} XML: {1}' -f $dt.CI_ID, (Get-ReportError $_)) }
+            $xmlFile = 'DT_{0}_{1}_{2}.xml' -f $app.CI_ID, $dt.CI_ID, (Get-SafeName $dt.LocalizedDisplayName)
+            [void](Save-RawText $RawXml $xmlFile $xmlText)
 
             $install   = Get-ActionArg $x 'InstallAction' 'InstallCommandLine'
             $uninstall = Get-ActionArg $x 'UninstallAction' 'InstallCommandLine'
@@ -681,13 +858,12 @@ Invoke-Section -Area $A -Name '06_DeploymentTypes' -Detail -RequiredCmdlets 'Get
                     $vals = Get-XmlTexts $mb "//*[local-name()='ConstantValue']/@Value" ','
                     $detValues = ('Operators: {0}; Values: {1}' -f $ops, $vals)
                 }
-                catch { $detection = 'Could not parse detection method (see raw XML)' }
+                catch { Add-SectionIssue ('Deployment type {0} detection XML: {1}' -f $dt.CI_ID, (Get-ReportError $_)) }
             }
             if ($detScript) {
                 $ext = Get-ScriptExtension $detType
-                $file = 'Detection_{0}_{1}{2}' -f (Get-SafeName $app.LocalizedDisplayName 60), (Get-SafeName $dt.LocalizedDisplayName 40), $ext
-                Save-RawText $RawScripts $file $detScript
-                $detection = 'Script: Raw\Scripts\' + $file
+                $file = 'Detection_{0}_{1}_{2}{3}' -f $app.CI_ID, $dt.CI_ID, (Get-SafeName $dt.LocalizedDisplayName), $ext
+                if (Save-RawText $RawScripts $file $detScript) { $detection = 'Script: Raw\Scripts\' + $file }
                 Add-Corpus 'Application' $obj 'DetectionScript' $detScript
             }
             Add-Corpus 'Application' $obj 'InstallCommandLine' $install
@@ -709,6 +885,7 @@ Invoke-Section -Area $A -Name '06_DeploymentTypes' -Detail -RequiredCmdlets 'Get
                 RunAs32Bit          = Get-ActionArg $x 'InstallAction' 'RunAs32Bit'
                 DetectionProvider   = $provider
                 MsiProductCode      = $productCode
+                HasScriptDetection  = [bool]$detScript
                 Detection           = $detection
                 DetectionRule       = $detValues
                 Requirements        = Get-XmlTexts $x "//*[local-name()='DeploymentType']/*[local-name()='Requirements']//*[local-name()='Annotation']/*[local-name()='DisplayName']/@Text"
@@ -724,7 +901,7 @@ Invoke-Section -Area $A -Name '06_DeploymentTypes' -Detail -RequiredCmdlets 'Get
 #region ---------- 07 Deployments ----------
 $A = 'Deployments'
 Invoke-Section -Area $A -Name '07_Deployments' -RequiredCmdlets 'Get-CMDeployment' -ScriptBlock {
-    $rows = Get-CMDeployment | ForEach-Object {
+    $rows = @(Get-CMDeployment | ForEach-Object {
         [pscustomobject]@{
             Software          = $_.SoftwareName
             FeatureType       = $(if ($FeatureTypes.ContainsKey([int]$_.FeatureType)) { $FeatureTypes[[int]$_.FeatureType] } else { $_.FeatureType })
@@ -742,8 +919,8 @@ Invoke-Section -Area $A -Name '07_Deployments' -RequiredCmdlets 'Get-CMDeploymen
             Other             = $_.NumberOther
             DeploymentID      = $_.DeploymentID
         }
-    }
-    $script:Kpi['Deployments'] = @($rows).Count
+    })
+    $script:Kpi['Deployments'] = $rows.Count
     $script:Kpi['Deployments to All Systems/All Users'] = @($rows | Where-Object BroadTarget).Count
     $rows
 }
@@ -780,19 +957,20 @@ Invoke-Section -Area $A -Name '09_TaskSequences' -RequiredCmdlets 'Get-CMTaskSeq
     $script:TaskSequences | Select-Object Name, PackageID, Description, BootImageID, TsEnabled, ReferencesCount,
         @{n = 'LastRefresh'; e = { Format-Value $_.LastRefreshTime } }, ObjectPath
 }
-Invoke-Section -Area $A -Name '09_TaskSequenceSteps' -Detail -RequiredCmdlets 'Get-CMTaskSequenceStep' -ScriptBlock {
+Invoke-Section -Area $A -Name '09_TaskSequenceSteps' -Detail -RequiresSection '09_TaskSequences' -RequiredCmdlets 'Get-CMTaskSequenceStep' -ScriptBlock {
     foreach ($ts in $script:TaskSequences) {
         try {
             $full  = Get-CMTaskSequence -TaskSequencePackageId $ts.PackageID
             $steps = @(Get-CMTaskSequenceStep -InputObject $full)
         }
-        catch { Write-Log ('TS steps {0}: {1}' -f $ts.Name, $_.Exception.Message) 'WARN'; continue }
+        catch { Add-SectionIssue ('Task sequence {0}: {1}' -f $ts.PackageID, (Get-ReportError $_)); continue }
         $n = 0
         foreach ($s in $steps) {
             $n++
             $type = "$($s.SmsProviderObjectPath)"; if (-not $type) { $type = "$($s.ObjectClass)" }
             $cmd = $null
-            try { $cmd = $s.CommandLine } catch { }
+            try { $cmd = $s.CommandLine }
+            catch { Add-SectionIssue ('Task sequence {0}, step {1}: {2}' -f $ts.PackageID, $n, (Get-ReportError $_)) }
             Add-Corpus 'TaskSequence' ('{0} / {1}' -f $ts.Name, $s.Name) 'CommandLine' $cmd
             [pscustomobject]@{
                 TaskSequence    = $ts.Name
@@ -813,10 +991,10 @@ Invoke-Section -Area $A -Name '09_BootImages' -RequiredCmdlets 'Get-CMBootImage'
 Invoke-Section -Area $A -Name '09_OSImages' -RequiredCmdlets 'Get-CMOperatingSystemImage' -ScriptBlock {
     Get-CMOperatingSystemImage | Select-Object Name, PackageID, Version, ImageOSVersion, Architecture, PkgSourcePath, @{n = 'LastRefresh'; e = { Format-Value $_.LastRefreshTime } }
 }
-Invoke-Section -Area $A -Name '09_OSUpgradePackages' -ScriptBlock {
-    $data = Get-IfCmdlet 'Get-CMOperatingSystemUpgradePackage'
-    if (-not $data) { $data = Get-IfCmdlet 'Get-CMOperatingSystemInstaller' }
-    $data | Select-Object Name, PackageID, Version, ImageOSVersion, PkgSourcePath
+$upgradePackageCmdlets = @('Get-CMOperatingSystemUpgradePackage', 'Get-CMOperatingSystemInstaller')
+Invoke-Section -Area $A -Name '09_OSUpgradePackages' -OneOfCmdlets $upgradePackageCmdlets -ScriptBlock {
+    $cmdlet = Get-Command -Name $upgradePackageCmdlets -ErrorAction SilentlyContinue | Select-Object -First 1
+    & $cmdlet | Select-Object Name, PackageID, Version, ImageOSVersion, PkgSourcePath
 }
 Invoke-Section -Area $A -Name '09_DriverPackages' -RequiredCmdlets 'Get-CMDriverPackage' -ScriptBlock {
     Get-CMDriverPackage -Fast | Select-Object Name, PackageID, Version, Manufacturer, PkgSourcePath, ObjectPath, @{n = 'LastRefresh'; e = { Format-Value $_.LastRefreshTime } }
@@ -830,7 +1008,7 @@ Invoke-Section -Area $A -Name '10_SoftwareUpdateGroups' -RequiredCmdlets 'Get-CM
         [pscustomobject]@{
             Name         = $_.LocalizedDisplayName
             CI_ID        = $_.CI_ID
-            Updates      = @($_.Updates).Count
+            Updates      = $_.Updates.Count
             IsDeployed   = $_.IsDeployed
             IsExpired    = $_.IsExpired
             ContainsExpiredOrSuperseded = $_.ContainsExpiredOrSupersededUpdates
@@ -842,10 +1020,11 @@ Invoke-Section -Area $A -Name '10_SoftwareUpdateGroups' -RequiredCmdlets 'Get-CM
 }
 Invoke-Section -Area $A -Name '10_AutomaticDeploymentRules' -RequiredCmdlets 'Get-CMSoftwareUpdateAutoDeploymentRule' -ScriptBlock {
     Get-CMSoftwareUpdateAutoDeploymentRule | ForEach-Object {
-        $base = Get-SafeName $_.Name 80
-        Save-RawText $RawXml ("ADR_{0}_Rule.xml" -f $base) $_.UpdateRuleXML
-        Save-RawText $RawXml ("ADR_{0}_DeploymentTemplate.xml" -f $base) $_.DeploymentTemplate
-        Save-RawText $RawXml ("ADR_{0}_Properties.xml" -f $base) $_.AutoDeploymentProperties
+        $base = '{0}_{1}' -f $_.AutoDeploymentID, (Get-SafeName $_.Name)
+        $files = foreach ($part in 'UpdateRuleXML', 'DeploymentTemplate', 'AutoDeploymentProperties') {
+            $file = "ADR_${base}_$part.xml"
+            if (Save-RawText $RawXml $file $_.$part) { "Raw\Xml\$file" }
+        }
         [pscustomobject]@{
             Name           = $_.Name
             Enabled        = $_.AutoDeploymentEnabled
@@ -855,7 +1034,7 @@ Invoke-Section -Area $A -Name '10_AutomaticDeploymentRules' -RequiredCmdlets 'Ge
             LastErrorTime  = Format-Value $_.LastErrorTime
             Schedule       = $_.Schedule
             Description    = $_.Description
-            RawXml         = "Raw\Xml\ADR_$base*.xml"
+            RawXml         = $files -join ' | '
         }
     }
 }
@@ -886,13 +1065,20 @@ Invoke-Section -Area $A -Name '11_ConfigurationItems' -RequiredCmdlets 'Get-CMCo
         IsAssigned, IsEnabled, IsExpired, LocalizedDescription, ObjectPath, CreatedBy, LastModifiedBy,
         @{n = 'DateCreated'; e = { Format-Value $_.DateCreated } }, @{n = 'DateLastModified'; e = { Format-Value $_.DateLastModified } }
 }
-Invoke-Section -Area $A -Name '11_ConfigurationItemSettings' -Detail -RequiredCmdlets 'Get-CMConfigurationItem' -ScriptBlock {
+Invoke-Section -Area $A -Name '11_ConfigurationItemSettings' -Detail -RequiresSection '11_ConfigurationItems' -RequiredCmdlets 'Get-CMConfigurationItem' -ScriptBlock {
     foreach ($ci in @($script:CIs | Where-Object { $_.IsUserDefined -ne $false })) {
-        try { $full = Get-CMConfigurationItem -Id $ci.CI_ID; $x = [xml]$full.SDMPackageXML } catch { continue }
+        try {
+            $full = Get-CMConfigurationItem -Id $ci.CI_ID
+            if (-not $full.SDMPackageXML) { Add-SectionIssue ('Configuration item {0} has no XML' -f $ci.CI_ID); continue }
+            $x = [xml]$full.SDMPackageXML
+        }
+        catch { Add-SectionIssue ('Configuration item {0} XML: {1}' -f $ci.CI_ID, (Get-ReportError $_)); continue }
         $ciName = $ci.LocalizedDisplayName
-        Save-RawText $RawXml ('CI_{0}.xml' -f (Get-SafeName $ciName)) (Protect-Secret $full.SDMPackageXML)
+        [void](Save-RawText $RawXml ('CI_{0}_{1}.xml' -f $ci.CI_ID, (Get-SafeName $ciName)) $full.SDMPackageXML)
         $ruleCount = @($x.SelectNodes("//*[local-name()='Rules']/*[local-name()='Rule']")).Count
+        $settingIndex = 0
         foreach ($s in @($x.SelectNodes("//*[local-name()='Settings']//*[*[local-name()='Annotation']]"))) {
+            $settingIndex++
             $sName = Get-XmlText $s "./*[local-name()='Annotation']/*[local-name()='DisplayName']/@Text"
             if (-not $sName) { $sName = Get-XmlText $s "./*[local-name()='Annotation']/*[local-name()='DisplayName']" }
             $disc = Get-XmlText $s ".//*[local-name()='DiscoveryScriptBody']"
@@ -901,13 +1087,13 @@ Invoke-Section -Area $A -Name '11_ConfigurationItemSettings' -Detail -RequiredCm
             $ext = Get-ScriptExtension $(if ($sType) { $sType.Value } else { 'PowerShell' })
             $files = @()
             if ($disc) {
-                $f = 'CI_{0}_{1}_Discovery{2}' -f (Get-SafeName $ciName 50), (Get-SafeName $sName 40), $ext
-                Save-RawText $RawScripts $f $disc; $files += $f
+                $f = 'CI_{0}_{1}_{2}_Discovery{3}' -f $ci.CI_ID, $settingIndex, (Get-SafeName $sName 40), $ext
+                if (Save-RawText $RawScripts $f $disc) { $files += $f }
                 Add-Corpus 'ConfigurationItem' "$ciName / $sName" 'DiscoveryScript' $disc
             }
             if ($rem) {
-                $f = 'CI_{0}_{1}_Remediation{2}' -f (Get-SafeName $ciName 50), (Get-SafeName $sName 40), $ext
-                Save-RawText $RawScripts $f $rem; $files += $f
+                $f = 'CI_{0}_{1}_{2}_Remediation{3}' -f $ci.CI_ID, $settingIndex, (Get-SafeName $sName 40), $ext
+                if (Save-RawText $RawScripts $f $rem) { $files += $f }
                 Add-Corpus 'ConfigurationItem' "$ciName / $sName" 'RemediationScript' $rem
             }
             Add-Corpus 'ConfigurationItem' $ciName 'Setting' ('{0} {1}' -f $sName, $s.InnerText)
@@ -917,6 +1103,8 @@ Invoke-Section -Area $A -Name '11_ConfigurationItemSettings' -Detail -RequiredCm
                 Setting           = $sName
                 SettingType       = $s.LocalName
                 DataType          = $s.GetAttribute('DataType')
+                HasDiscoveryScript = [bool]$disc
+                HasRemediationScript = [bool]$rem
                 Location          = Get-XmlTexts $s ".//*[local-name()='Key' or local-name()='ValueName' or local-name()='Path' or local-name()='Filter' or local-name()='Query' or local-name()='Namespace' or local-name()='Class' or local-name()='Property']" ' \ '
                 Scripts           = ($files -join ' | ')
                 RulesInCI         = $ruleCount
@@ -941,13 +1129,13 @@ Invoke-Section -Area $A -Name '12_AntimalwarePolicies' -RequiredCmdlets 'Get-CMA
 }
 Invoke-Section -Area $A -Name '12_FirewallPolicies' -RequiredCmdlets 'Get-CMWindowsFirewallPolicy' -ScriptBlock {
     Get-CMWindowsFirewallPolicy | ForEach-Object {
-        Save-RawText $RawXml ('Firewall_{0}.xml' -f (Get-SafeName $_.LocalizedDisplayName)) $_.SDMPackageXML
+        [void](Save-RawText $RawXml ('Firewall_{0}_{1}.xml' -f $_.CI_ID, (Get-SafeName $_.LocalizedDisplayName)) $_.SDMPackageXML)
         $_ | ConvertTo-FlatObject
     }
 }
 Invoke-Section -Area $A -Name '12_ExploitGuardPolicies' -RequiredCmdlets 'Get-CMWindowsDefenderExploitGuardPolicy' -ScriptBlock {
     Get-CMWindowsDefenderExploitGuardPolicy | ForEach-Object {
-        Save-RawText $RawXml ('ExploitGuard_{0}.xml' -f (Get-SafeName $_.LocalizedDisplayName)) $_.SDMPackageXML
+        [void](Save-RawText $RawXml ('ExploitGuard_{0}_{1}.xml' -f $_.CI_ID, (Get-SafeName $_.LocalizedDisplayName)) $_.SDMPackageXML)
         $_ | ConvertTo-FlatObject
     }
 }
@@ -964,7 +1152,8 @@ $A = 'BitLocker'
 Invoke-Section -Area $A -Name '13_BitLockerPolicies' -RequiredCmdlets 'Get-CMBlmSetting' -ScriptBlock {
     Get-CMBlmSetting | ForEach-Object {
         $name = $_.LocalizedDisplayName
-        Save-RawText $RawXml ('BitLocker_{0}.xml' -f (Get-SafeName $name)) (Protect-Secret $_.SDMPackageXML)
+        $file = 'BitLocker_{0}_{1}.xml' -f $_.CI_ID, (Get-SafeName $name)
+        $saved = Save-RawText $RawXml $file $_.SDMPackageXML
         [pscustomobject]@{
             Name        = $name
             CI_ID       = $_.CI_ID
@@ -972,24 +1161,37 @@ Invoke-Section -Area $A -Name '13_BitLockerPolicies' -RequiredCmdlets 'Get-CMBlm
             Description = $_.LocalizedDescription
             ModifiedBy  = $_.LastModifiedBy
             Modified    = Format-Value $_.DateLastModified
-            RawXml      = 'Raw\Xml\BitLocker_{0}.xml' -f (Get-SafeName $name)
+            RawXml      = $(if ($saved) { "Raw\Xml\$file" })
         }
     }
 }
+$script:Kpi['BitLocker C: protection (devices with known status)'] = 'Unknown'
+$script:Kpi['BitLocker C: devices with unknown status'] = 'Unknown'
+$script:Kpi['BitLocker C: known status coverage (visible All Systems records)'] = 'Unknown'
 Invoke-Section -Area $A -Name '13_BitLockerVolumeStatus' -RequiresCim -ScriptBlock {
-    $vols = @(Get-SmsInstance -ClassName 'SMS_G_System_ENCRYPTABLE_VOLUME' | ForEach-Object {
+    $vols = @(Get-SmsInstance -ClassName 'SMS_G_System_ENCRYPTABLE_VOLUME' -Property 'ResourceID', 'DriveLetter', 'ProtectionStatus', 'PersistentVolumeID' | ForEach-Object {
         [pscustomobject]@{
             Device           = Get-DeviceName $_.ResourceID
             ResourceID       = $_.ResourceID
             DriveLetter      = $_.DriveLetter
-            ProtectionStatus = $BitLockerStatus[[int]$_.ProtectionStatus]
+            ProtectionStatus = $(if ([string]$_.ProtectionStatus -in @('0', '1', '2')) { $BitLockerStatus[[int]$_.ProtectionStatus] } else { 'Unknown' })
             PersistentVolumeID = $_.PersistentVolumeID
         }
     })
-    $osVols = @($vols | Where-Object { $_.DriveLetter -eq 'C:' })
-    if ($osVols.Count -gt 0) {
-        $on = @($osVols | Where-Object { $_.ProtectionStatus -eq 'Protection on' }).Count
-        $script:Kpi['BitLocker C: protected (inventoried devices)'] = '{0} of {1} ({2:N0} %)' -f $on, $osVols.Count, (100 * $on / $osVols.Count)
+    $deviceStatus = @{}
+    foreach ($group in ($vols | Where-Object { $_.DriveLetter -eq 'C:' -and $null -ne $_.ResourceID } | Group-Object ResourceID)) {
+        $statuses = @($group.Group.ProtectionStatus | Select-Object -Unique)
+        $deviceStatus[$group.Name] = if ($statuses.Count -eq 1) { $statuses[0] } else { 'Unknown' }
+    }
+    $known = @($deviceStatus.Keys | Where-Object { $deviceStatus[$_] -ne 'Unknown' })
+    if ($known.Count) {
+        $on = @($known | Where-Object { $deviceStatus[$_] -eq 'Protection on' }).Count
+        $script:Kpi['BitLocker C: protection (devices with known status)'] = '{0} of {1} ({2:N0} %)' -f $on, $known.Count, (100 * $on / $known.Count)
+    }
+    if ($deviceStatus.Count) { $script:Kpi['BitLocker C: devices with unknown status'] = $deviceStatus.Count - $known.Count }
+    if ($script:DeviceMap.Count) {
+        $visibleKnown = @($known | Where-Object { $script:DeviceMap.ContainsKey($_) }).Count
+        $script:Kpi['BitLocker C: known status coverage (visible All Systems records)'] = '{0} of {1}' -f $visibleKnown, $script:DeviceMap.Count
     }
     $vols
 }
@@ -997,37 +1199,64 @@ Invoke-Section -Area $A -Name '13_BitLockerVolumeStatus' -RequiresCim -ScriptBlo
 
 #region ---------- 14 Co-management and cloud ----------
 $A = 'Co-management'
-Invoke-Section -Area $A -Name '14_CoManagementPolicy' -RequiredCmdlets 'Get-CMCoManagementPolicy' -ScriptBlock {
-    Get-CMCoManagementPolicy | ForEach-Object {
-        $xmlText = "$($_.SDMPackageXML)"
-        $name = $_.LocalizedDisplayName
-        Save-RawText $RawXml ('CoManagement_{0}.xml' -f (Get-SafeName $name)) (Protect-Secret $xmlText)
+Invoke-Section -Area $A -Name '14_CoManagementPolicy' -RequiredCmdlets 'Get-CMConfigurationPolicy' -ScriptBlock {
+    $policies = @(Get-CMConfigurationPolicy -Fast | Where-Object {
+        $_.CategoryInstance_UniqueIDs -contains 'SettingsAndPolicy:SMS_CoManagementSettings' -or
+        $_.LocalizedDisplayName -in @('CoMgmtSettingsProd', 'CoMgmtSettingsPilot')
+    })
+    foreach ($policy in $policies) {
+        try { $fullPolicy = Get-CMConfigurationPolicy -Id $policy.CI_ID }
+        catch { Add-SectionIssue ('Co-management policy {0}: {1}' -f $policy.CI_ID, (Get-ReportError $_)); continue }
+        $xmlText = [string]$fullPolicy.SDMPackageXML
+        $name = $policy.LocalizedDisplayName
+        $file = 'CoManagement_{0}_{1}.xml' -f $policy.CI_ID, (Get-SafeName $name)
+        $saved = Save-RawText $RawXml $file $xmlText
         # Best-effort read of the workload value from the policy XML (setting containing "Capabilit").
         $flag = $null
         $m = [regex]::Match($xmlText, '(?is)Capabilit[^<]{0,200}?<[^>]*ConstantValue[^>]*Value="(\d+)"')
         if (-not $m.Success) { $m = [regex]::Match($xmlText, '(?is)Capabilit\w*"?[^>]*?Value="(\d+)"') }
         if ($m.Success) { $flag = $m.Groups[1].Value }
+        else { Add-SectionIssue ('Workload value unavailable for policy {0}' -f $policy.CI_ID) }
         [pscustomobject]@{
             Name                 = $name
-            CI_ID                = $_.CI_ID
-            IsAssigned           = $_.IsAssigned
+            CI_ID                = $policy.CI_ID
+            IsAssigned           = $policy.IsAssigned
             WorkloadValue        = $flag
             WorkloadsToIntune    = ConvertFrom-WorkloadFlag $flag
             Note                 = 'Workloads are read best-effort from the policy XML. Verify in the console (Cloud Attach > Workloads).'
-            Modified             = Format-Value $_.DateLastModified
-            RawXml               = 'Raw\Xml\CoManagement_{0}.xml' -f (Get-SafeName $name)
+            Modified             = Format-Value $policy.DateLastModified
+            RawXml               = $(if ($saved) { "Raw\Xml\$file" })
         }
     }
 }
+$script:Kpi['Co-managed devices (reported state)'] = 'Unknown'
+$script:Kpi['Co-management devices with unknown state'] = 'Unknown'
 Invoke-Section -Area $A -Name '14_CoManagementDeviceState' -RequiresCim -ScriptBlock {
-    Get-SmsInstance -ClassName 'SMS_Client_ComanagementState' | ForEach-Object {
+    $states = @(Get-SmsInstance -ClassName 'SMS_Client_ComanagementState' | ForEach-Object {
         $row = $_ | ConvertTo-FlatObject
         $row | Add-Member -NotePropertyName Device -NotePropertyValue (Get-DeviceName $_.ResourceId) -Force
-        if ($_.PSObject.Properties['ComgmtWorkloads']) {
-            $row | Add-Member -NotePropertyName WorkloadsDecoded -NotePropertyValue (ConvertFrom-WorkloadFlag $_.ComgmtWorkloads) -Force
-        }
+        $enrolled = [string]$_.MDMEnrolled
+        $policyPresent = [string]$_.ComgmtPolicyPresent
+        $status = if ($enrolled -in @('1', 'True') -and $policyPresent -in @('1', 'True')) { 'Co-managed' }
+                  elseif ($enrolled -in @('0', 'False') -or $policyPresent -in @('0', 'False')) { 'Not co-managed' }
+                  else { 'Unknown' }
+        $row | Add-Member -NotePropertyName CoManagementStatus -NotePropertyValue $status -Force
+        $row | Add-Member -NotePropertyName WorkloadsDecoded -NotePropertyValue (ConvertFrom-WorkloadFlag $_.ComgmtWorkloads) -Force
         $row
+    })
+    if ($states.Count) {
+        $counts = @{ 'Co-managed' = 0; 'Not co-managed' = 0; Unknown = 0 }
+        $identified = $states | Where-Object { $null -ne $_.ResourceID }
+        foreach ($g in ($identified | Group-Object ResourceID)) {
+            $values = @($g.Group.CoManagementStatus | Select-Object -Unique)
+            $status = if ($values.Count -eq 1) { $values[0] } else { 'Unknown' }
+            $counts[$status]++
+        }
+        if ($counts['Co-managed'] + $counts['Not co-managed']) { $script:Kpi['Co-managed devices (reported state)'] = $counts['Co-managed'] }
+        if ($identified) { $script:Kpi['Co-management devices with unknown state'] = $counts.Unknown }
+        if (@($identified).Count -lt $states.Count) { Add-SectionIssue 'Some co-management records have no resource ID and were excluded from device counts.' }
     }
+    $states
 }
 #endregion
 
@@ -1037,41 +1266,47 @@ Invoke-Section -Area $A -Name '15_WiFiProfiles' -RequiredCmdlets 'Get-CMWireless
     Get-CMWirelessProfileConfigurationItem | ForEach-Object {
         $raw  = [System.Net.WebUtility]::HtmlDecode("$($_.SDMPackageXML)")
         $name = $_.LocalizedDisplayName
-        Save-RawText $RawXml ('WiFi_{0}.xml' -f (Get-SafeName $name)) (Protect-Secret $raw)
-        $get = { param($tag) (@([regex]::Matches($raw, "(?is)<$tag>(.*?)</$tag>") | ForEach-Object { $_.Groups[1].Value.Trim() } | Select-Object -Unique) -join ' | ') }
+        [void](Save-RawText $RawXml ('WiFi_{0}_{1}.xml' -f $_.CI_ID, (Get-SafeName $name)) $raw)
+        $wlan = [regex]::Match($raw, '(?is)<WLANProfile\b[^>]*>.*?</WLANProfile\s*>')
+        $profile = $null
+        if ($wlan.Success) {
+            try { $profile = [xml]$wlan.Value }
+            catch { Add-SectionIssue ('Wi-Fi profile {0} XML: {1}' -f $_.CI_ID, (Get-ReportError $_)) }
+        } else { Add-SectionIssue ('Wi-Fi profile {0} has no WLAN profile XML' -f $_.CI_ID) }
         [pscustomobject]@{
             Name           = $name
             CI_ID          = $_.CI_ID
             IsAssigned     = $_.IsAssigned
-            SSID           = & $get 'name'
-            Authentication = & $get 'authentication'
-            Encryption     = & $get 'encryption'
-            UseOneX        = & $get 'useOneX'
-            ConnectionMode = & $get 'connectionMode'
-            Note           = 'Pre-shared keys are masked in the raw XML.'
+            SSID           = Get-XmlTexts $profile "//*[local-name()='SSID']/*[local-name()='name']"
+            Authentication = Get-XmlTexts $profile "//*[local-name()='authEncryption']/*[local-name()='authentication']"
+            Encryption     = Get-XmlTexts $profile "//*[local-name()='authEncryption']/*[local-name()='encryption']"
+            UseOneX        = Get-XmlTexts $profile "//*[local-name()='authEncryption']/*[local-name()='useOneX']"
+            ConnectionMode = Get-XmlText $profile "/*[local-name()='WLANProfile']/*[local-name()='connectionMode']"
         }
     }
 }
 Invoke-Section -Area $A -Name '15_VpnProfiles' -RequiredCmdlets 'Get-CMVpnProfileConfigurationItem' -ScriptBlock {
     Get-CMVpnProfileConfigurationItem | ForEach-Object {
-        Save-RawText $RawXml ('VPN_{0}.xml' -f (Get-SafeName $_.LocalizedDisplayName)) (Protect-Secret $_.SDMPackageXML)
+        [void](Save-RawText $RawXml ('VPN_{0}_{1}.xml' -f $_.CI_ID, (Get-SafeName $_.LocalizedDisplayName)) $_.SDMPackageXML)
         $_ | Select-Object @{n = 'Name'; e = { $_.LocalizedDisplayName } }, CI_ID, IsAssigned, LocalizedDescription, @{n = 'Modified'; e = { Format-Value $_.DateLastModified } }
     }
 }
-Invoke-Section -Area $A -Name '15_CertificateAndOtherProfiles' -ScriptBlock {
-    $map = [ordered]@{
-        'Get-CMCertificateProfileScep'                     = 'SCEP certificate'
-        'Get-CMCertificateProfilePfx'                      = 'PFX certificate'
-        'Get-CMCertificateProfileTrustedRootCA'            = 'Trusted root CA'
-        'Get-CMRemoteConnectionProfileConfigurationItem'   = 'Remote connection'
-        'Get-CMUserDataAndProfileConfigurationItem'        = 'User data and profiles'
-        'Get-CMEmailProfile'                               = 'Email profile'
-    }
-    foreach ($cmd in $map.Keys) {
-        foreach ($o in @(Get-IfCmdlet $cmd)) {
-            if ($null -eq $o) { continue }
+$profileCmdlets = [ordered]@{
+    'Get-CMCertificateProfileScep'                     = 'SCEP certificate'
+    'Get-CMCertificateProfilePfx'                      = 'PFX certificate'
+    'Get-CMCertificateProfileTrustedRootCA'            = 'Trusted root CA'
+    'Get-CMRemoteConnectionProfileConfigurationItem'   = 'Remote connection'
+    'Get-CMUserDataAndProfileConfigurationItem'        = 'User data and profiles'
+    'Get-CMEmailProfile'                               = 'Email profile'
+}
+Invoke-Section -Area $A -Name '15_CertificateAndOtherProfiles' -OneOfCmdlets @($profileCmdlets.Keys) -ScriptBlock {
+    foreach ($cmd in $profileCmdlets.Keys) {
+        if (-not (Get-Command -Name $cmd -ErrorAction SilentlyContinue)) { continue }
+        try { $profiles = @(& $cmd) }
+        catch { Add-SectionIssue ('{0}: {1}' -f $cmd, (Get-ReportError $_)); continue }
+        foreach ($o in $profiles) {
             [pscustomobject]@{
-                ProfileType = $map[$cmd]
+                ProfileType = $profileCmdlets[$cmd]
                 Name        = $o.LocalizedDisplayName
                 CI_ID       = $o.CI_ID
                 IsAssigned  = $o.IsAssigned
@@ -1094,8 +1329,8 @@ Invoke-Section -Area $A -Name '16_RunScripts' -RequiredCmdlets 'Get-CMScript' -S
         }
         $file = $null
         if ($body) {
-            $file = 'RunScript_{0}.ps1' -f (Get-SafeName $_.ScriptName)
-            Save-RawText $RawScripts $file $body
+            $rawFile = 'RunScript_{0}_{1}.ps1' -f $_.ScriptGuid, (Get-SafeName $_.ScriptName)
+            if (Save-RawText $RawScripts $rawFile $body) { $file = $rawFile }
             Add-Corpus 'RunScript' $_.ScriptName 'Body' $body
         }
         [pscustomobject]@{
@@ -1123,7 +1358,7 @@ Invoke-Section -Area $A -Name '17_LocalAdmin_Traces' -ScriptBlock {
                 Object  = $c.Object
                 Field   = $c.Field
                 Match   = $m.Value
-                Context = ($c.Text.Substring($start, $len) -replace '\s+', ' ')
+                Context = $(if ($IncludeSensitiveData) { $c.Text.Substring($start, $len) -replace '\s+', ' ' })
             }
         }
     }
@@ -1138,7 +1373,7 @@ Invoke-Section -Area $A -Name '17_HardwareInventoryClasses' -RequiresCim -Script
     foreach ($cl in $classes) {
         $isAdmin = $cl.CimClassName -match $pattern
         $count = $null
-        if ($isAdmin) {
+        if ($isAdmin -and $IncludeSensitiveData) {
             try {
                 $rows = @(Get-SmsInstance -ClassName $cl.CimClassName | ForEach-Object {
                     $r = $_ | ConvertTo-FlatObject
@@ -1148,7 +1383,7 @@ Invoke-Section -Area $A -Name '17_HardwareInventoryClasses' -RequiresCim -Script
                 $count = Export-Data -Name ('17_LocalAdminData_{0}' -f $cl.CimClassName) -Data $rows
                 $script:Kpi["Inventory rows in $($cl.CimClassName)"] = $count
             }
-            catch { Write-Log ('{0}: {1}' -f $cl.CimClassName, $_.Exception.Message) 'WARN' }
+            catch { Add-SectionIssue ('{0}: {1}' -f $cl.CimClassName, (Get-ReportError $_)) }
         }
         [pscustomobject]@{ ClassName = $cl.CimClassName; PossibleLocalAdminData = $isAdmin; RowsExported = $count }
     }
@@ -1156,8 +1391,11 @@ Invoke-Section -Area $A -Name '17_HardwareInventoryClasses' -RequiresCim -Script
 #endregion
 }
 finally {
-    Set-Location $OriginalLocation
-    if ($script:Cim) { Remove-CimSession $script:Cim -ErrorAction SilentlyContinue }
+    try { if ($changedLocation) { Set-Location -LiteralPath $OriginalLocation.Path } }
+    finally {
+        if ($script:Cim) { Remove-CimSession $script:Cim -ErrorAction SilentlyContinue }
+        if ($createdDrive) { Remove-PSDrive -Name $SiteCode -PSProvider CMSite -Scope Script -ErrorAction SilentlyContinue }
+    }
 }
 
 #region ---------- Summary and ZIP ----------
@@ -1167,27 +1405,37 @@ $kpiHtml = ($script:Kpi.GetEnumerator() | ForEach-Object { [pscustomobject]@{ Me
 $secHtml = ($script:Summary | ConvertTo-Html -Fragment) -join "`n"
 $css = 'body{font-family:Segoe UI,Arial,sans-serif;margin:24px;color:#222}h1{font-size:22px}h2{font-size:17px;margin-top:28px}' +
        'table{border-collapse:collapse}th,td{border:1px solid #ccc;padding:4px 10px;font-size:13px;text-align:left;vertical-align:top}th{background:#f0f0f0}'
+$htmlTag = [Net.WebUtility]::HtmlEncode($CustomerTag)
+$htmlSite = [Net.WebUtility]::HtmlEncode($SiteCode)
+$htmlProvider = if ($ProviderMachineName) { [Net.WebUtility]::HtmlEncode($ProviderMachineName) } else { 'Unverified' }
+$exportNote = if ($IncludeSensitiveData) { 'Sensitive export is enabled. Raw XML masking is best effort. Script bodies and detailed text can contain credentials.' }
+              else { 'The default export contains selected inventory fields. Review customer-specific details before sharing.' }
 $html = @"
 <!DOCTYPE html>
-<html><head><meta charset="utf-8"><title>CM inventory $CustomerTag</title><style>$css</style></head>
+<html><head><meta charset="utf-8"><title>CM inventory $htmlTag</title><style>$css</style></head>
 <body>
-<h1>Configuration Manager inventory - $CustomerTag</h1>
-<p>Site $SiteCode, SMS Provider $ProviderMachineName, run $(Get-Date -Format 'yyyy-MM-dd HH:mm') by $env:USERDOMAIN\$env:USERNAME. Module version $($cmModule.Version).</p>
+<h1>Configuration Manager inventory - $htmlTag</h1>
+<p>Site $htmlSite, SMS Provider $htmlProvider, run $(Get-Date -Format 'yyyy-MM-dd HH:mm'). Module version $($cmModule.Version).</p>
+<p>Counts reflect records returned to the caller. Compare coverage against the intended site scope before relying on totals.</p>
 <h2>Key metrics</h2>
 $kpiHtml
 <h2>Sections</h2>
 $secHtml
-<p>Raw\Xml holds policy/ADR/CI XML (secrets masked). Raw\Scripts holds detection, CI and Run Scripts bodies exported as-is: review before sharing.</p>
+<p>$exportNote</p>
 </body></html>
 "@
 Set-Content -LiteralPath (Join-Path $RunFolder '00_Summary.html') -Value $html -Encoding UTF8
 
-$errors = @($script:Summary | Where-Object { $_.Status -like 'Error*' }).Count
-Write-Log ('Done: {0} sections, {1} with errors. Output: {2}' -f $script:Summary.Count, $errors, $RunFolder) $(if ($errors) { 'WARN' } else { 'OK' })
+$failed = @($script:Summary | Where-Object Status -eq 'Failed').Count
+$partial = @($script:Summary | Where-Object Status -eq 'Partial').Count
+$unavailable = @($script:Summary | Where-Object Status -eq 'Unavailable').Count
+$summaryLevel = if ($failed -or $partial -or $unavailable) { 'WARN' } else { 'OK' }
+Write-Log ('Done: {0} sections, {1} failed, {2} partial, {3} unavailable. Output: {4}' -f $script:Summary.Count, $failed, $partial, $unavailable, $RunFolder) $summaryLevel
 
 if (-not $NoZip) {
     $zip = "$RunFolder.zip"
-    Compress-Archive -Path (Join-Path $RunFolder '*') -DestinationPath $zip -Force
+    $files = @(Get-ChildItem -LiteralPath $RunFolder | Select-Object -ExpandProperty FullName)
+    Compress-Archive -LiteralPath $files -DestinationPath $zip
     Write-Log ('ZIP: {0}' -f $zip) 'OK'
 }
 #endregion
