@@ -32,7 +32,9 @@ $testState = @{
     ClientSettingRowsProduced = 0
     ClientSettingLookups = 0
     DriveChanges = 0
-    QueryLimitChanges = 0
+    QueryLimit = 1000
+    QueryLimitDuringRun = $null
+    QueryLimitSets = 0
     SessionsRemoved = 0
     CimComputers = [Collections.Generic.List[string]]::new()
     CimNamespaces = [Collections.Generic.List[string]]::new()
@@ -49,7 +51,8 @@ function Get-Command {
     foreach ($commandName in $Name) {
         if ($commandName -in 'Get-CMProgram', 'Get-CMScript', 'Get-CMDevice', 'Get-CMConnectionManager',
             'Get-CMWindowsFirewallPolicy', 'Get-CMCollection', 'Get-CMMaintenanceWindow', 'Get-CMDeployment',
-            'Get-CMConfigurationItem', 'Get-CMConfigurationItemXMLDefinition', 'Get-CMConfigurationPolicy', 'Get-CMClientSetting') {
+            'Get-CMConfigurationItem', 'Get-CMConfigurationItemXMLDefinition', 'Get-CMConfigurationPolicy', 'Get-CMClientSetting',
+            'Get-CMQueryResultMaximum', 'Set-CMQueryResultMaximum') {
             Microsoft.PowerShell.Core\Get-Command -Name $commandName -CommandType Function -ErrorAction Stop
         }
     }
@@ -158,14 +161,19 @@ function Get-CimInstance {
     }
 }
 
+function Get-CMQueryResultMaximum { $testState.QueryLimit }
+
 function Set-CMQueryResultMaximum {
-    $testState.QueryLimitChanges++
-    throw 'Inventory must not change the ConfigMgr query limit.'
+    param([int]$Maximum)
+    Assert $testState.AtSiteDrive 'The query limit must be changed from the site drive.'
+    $testState.QueryLimitSets++
+    $testState.QueryLimit = $Maximum
 }
 
 function Get-CMDevice {
     param([switch]$Fast)
     $testState.DeviceQueries++
+    $testState.QueryLimitDuringRun = $testState.QueryLimit
     if ($testState.DeviceFailure) { throw [UnauthorizedAccessException]::new('Synthetic device query failure') }
     if ($testState.LargeInventory) {
         foreach ($number in 1..$largeInventoryCount) {
@@ -307,8 +315,11 @@ try {
     $safePrograms = @(Import-Csv -LiteralPath (Join-Path $safeRun '08_Programs.csv') -Delimiter ';')
     $safeScript = Import-Csv -LiteralPath (Join-Path $safeRun '16_RunScripts.csv') -Delimiter ';'
     Assert ($safePrograms.Count -eq 10 -and $safePrograms[0].Program -eq $firstProgramName -and $safeScript.Name -eq 'Test script') 'Default inventory should retain safe program and script metadata.'
+    Assert ($safePrograms[0].CommandLine -like "*$commandMarker*") 'Default inventory must include program command lines for migration planning.'
     $safeFiles = Get-ChildItem -LiteralPath $safeRun -File -Recurse
-    Assert (-not ($safeFiles | Select-String -Pattern $commandMarker, $rawMarker, $xmlMarker -SimpleMatch)) 'Default inventory exposed sensitive fields or raw content.'
+    Assert (-not ($safeFiles | Select-String -Pattern $rawMarker, $xmlMarker -SimpleMatch)) 'Default inventory exposed raw content.'
+    Assert (-not ($safeFiles | Where-Object Name -ne '08_Programs.csv' | Select-String -Pattern $commandMarker -SimpleMatch)) 'Command lines must only appear in the programs CSV by default.'
+    Assert ($testState.QueryLimitDuringRun -eq 100000 -and $testState.QueryLimit -eq 1000) 'The query limit must be raised during the run and restored afterwards.'
     Assert (-not (Test-Path -LiteralPath (Join-Path $safeRun 'Raw'))) 'Default inventory must omit raw files.'
     $safeSummary = Import-Csv -LiteralPath (Join-Path $safeRun '00_Summary.csv') -Delimiter ';'
     Assert (($safeSummary | Where-Object Section -eq '16_RunScripts').Status -eq 'OK') 'A single successfully exported row must count as OK.'
@@ -441,7 +452,7 @@ try {
     Assert (-not $testState.AtSiteDrive) 'A site mismatch must restore the original location.'
     Assert ($testState.DeviceQueries -eq 5) 'A provider or site mismatch must stop before any inventory queries.'
     Assert ($testState.DriveChanges -eq 0) 'The script changed an existing CMSite drive.'
-    Assert ($testState.QueryLimitChanges -eq 0) 'The script changed the ConfigMgr query limit.'
+    Assert ($testState.QueryLimit -eq 1000 -and $testState.QueryLimitSets -eq 10) 'Each inventory run must raise and restore the query limit; runs stopped by validation must not change it.'
     Assert ($testState.CimComputers.Count -eq 5 -and @($testState.CimComputers | Where-Object { $_ -ne $testState.Provider }).Count -eq 0) 'CIM must use only the verified provider.'
     Assert ($testState.CimNamespaces.Count -gt 0 -and @($testState.CimNamespaces | Where-Object { $_ -ne 'root\SMS\site_P01' }).Count -eq 0) 'CIM queries must use only the selected site namespace.'
     Assert ($testState.SessionsRemoved -eq 5) 'The script must remove each synthetic CIM session it opened.'

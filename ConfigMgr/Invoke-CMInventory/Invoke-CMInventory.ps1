@@ -4,8 +4,10 @@
 
 .DESCRIPTION
     Exports selected inventory fields to CSV (semicolon-delimited, UTF-8 with BOM for Excel), an HTML
-    report with a preview for each inventory section, and a ZIP. Use -IncludeSensitiveData to export
-    raw XML, scripts and detailed text fields to separate files.
+    report with a preview for each inventory section, and a ZIP. The default fields are chosen to support
+    a move from ConfigMgr to Intune (application commands and detection, collection queries, client setting
+    values, co-management state, primary users, PXE settings). Use -IncludeSensitiveData to also export
+    raw XML, script bodies and other detailed text to separate files.
 
     Areas covered:
       01 Site infrastructure  - sites, versions/updates, site system roles, component/system status,
@@ -31,8 +33,9 @@
       17 Local admins         - traces of local admin/LAPS management in CIs, apps, programs, TS steps and
                                 scripts, plus any hardware inventory classes for local group membership
 
-    Queries the site without changing its settings. Review reports before sharing: even the default
-    inventory contains customer-specific names and topology. Optional raw data can contain credentials.
+    Queries the site without changing its settings. The ConfigMgr query limit is raised to 100000 for this
+    PowerShell session and restored afterwards. Review reports before sharing: the default inventory contains
+    customer-specific names, topology and command lines. Optional raw data can contain credentials.
 
 .PARAMETER SiteCode
     Site code. Uses the current CMSite drive or the only existing CMSite drive if omitted.
@@ -63,8 +66,9 @@
     bounded as well. The report and its counts are for verification only.
 
 .PARAMETER IncludeSensitiveData
-    Also exports raw XML, script bodies, command lines, collection variable values and other detailed
-    text. XML masking is best effort. Treat this output as sensitive and review it before sharing.
+    Also exports raw XML, script bodies, task sequence command lines, collection variable values, trace
+    excerpts and every provider property. XML masking is best effort. Treat this output as sensitive and
+    review it before sharing.
 
 .PARAMETER ExploitGuardPolicyName
     One or more exact policy names from the Exploit Guard console view. Use when policy metadata does
@@ -104,7 +108,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$CMPSSuppressFastNotUsedCheck = $true
+$global:CMPSSuppressFastNotUsedCheck = $true
 $sampleLimit = if ($QuickTest) { @{ First = 20 } } else { @{} }
 
 #region ---------- Output setup ----------
@@ -172,7 +176,7 @@ function Save-RawText {
 
 function Get-ReportError {
     param([System.Management.Automation.ErrorRecord]$Record)
-    $description = if ($IncludeSensitiveData) { $Record.Exception.Message } else { $Record.Exception.GetType().Name }
+    $description = '{0}: {1}' -f $Record.Exception.GetType().Name, $Record.Exception.Message
     $lineNumber = $Record.InvocationInfo.ScriptLineNumber
     if ($lineNumber -gt 0) { return '{0} (line {1})' -f $description, $lineNumber }
     $description
@@ -202,6 +206,7 @@ $ReportFields = @{
     '01_SiteSystemStatus' = 'SiteCode Server Role Status PercentFree FreeKB TotalKB DownSince'
     '01_ComponentStatus' = 'SiteCode MachineName ComponentName Status State Errors Warnings Infos LastContacted'
     '01_SiteMaintenanceTasks' = 'ItemName SiteCode Enabled DaysOfWeek BeginTime EndTime LatestUpdateTime'
+    '01_DistributionPoints' = 'ServerName SiteCode IsPXE SupportUnknownMachines IsMulticast IsPullDP IsPeerDP IsActive IsProtected Description'
     '01_DistributionPointGroups' = 'Name GroupID MemberCount ContentCount HasMember CreatedOn'
     '01_ContentDistributionStatus' = 'SoftwareName PackageID ObjectTypeID Targeted NumberSuccess NumberInProgress NumberErrors NumberUnknown LastUpdateDate'
     '01_Boundaries' = 'Name Type Value BoundaryId GroupCount SiteSystems CreatedOn'
@@ -210,24 +215,24 @@ $ReportFields = @{
     '01_Accounts' = 'SiteCode AccountID AccountUsage'
     '01_CloudManagementGateway' = 'Name ServiceName SiteCode DeploymentStatus ServiceState'
     '01_AzureServices' = 'Name ServiceName ServiceType ServiceID SiteCode'
-    '02_AdministrativeUsers' = 'IsGroup Roles SecurityScopes Collections CreatedDate'
+    '02_AdministrativeUsers' = 'LogonName IsGroup Roles SecurityScopes Collections CreatedDate'
     '02_SecurityRoles' = 'RoleName RoleID IsBuiltIn NumberOfAdmins CopiedFromID LastModifiedDate'
     '02_SecurityScopes' = 'CategoryName CategoryID IsBuiltIn NumberOfAdmins NumberOfObjects'
-    '03_Devices' = 'Name ResourceID IsClient IsActive ClientActiveStatus ClientVersion DeviceOS DeviceOSBuild Domain ADSiteName SiteCode IsVirtualMachine DeviceOwner LastActiveTime LastPolicyRequest LastDDR LastHardwareScan IsObsolete IsBlocked IsApproved ClientCertType'
+    '03_Devices' = 'Name ResourceID IsClient IsActive ClientActiveStatus ClientVersion DeviceOS DeviceOSBuild Domain ADSiteName SiteCode CoManaged IsVirtualMachine PrimaryUser DeviceOwner LastActiveTime LastPolicyRequest LastDDR LastHardwareScan IsObsolete IsBlocked IsApproved ClientCertType'
     '03_ClientVersionSummary' = 'ClientVersion Count'
     '03_OSBuildSummary' = 'OS Build Count'
     '04_ClientSettings' = 'Name SettingsID Priority Type Enabled Assignments DateModified'
     '04_ClientSettingAssignments' = 'ClientSetting CollectionID CollectionName AssignmentID'
-    '04_ClientSettingValues' = 'ClientSetting Priority SettingType Key'
+    '04_ClientSettingValues' = 'ClientSetting Priority SettingType Key Value'
     '05_Collections' = 'Name CollectionID Type BuiltIn MemberCount LimitingCollection LimitingCollectionID RefreshType MaintenanceWindows Variables IncludeExcludeCount FolderPath LastMemberChange LastRefresh'
-    '05_CollectionRules' = 'Collection CollectionID RuleType RuleName ResourceID IncludeID ExcludeID'
+    '05_CollectionRules' = 'Collection CollectionID RuleType RuleName Query ResourceID IncludeID ExcludeID'
     '05_MaintenanceWindows' = 'Collection CollectionID Name AppliesTo Enabled StartTime DurationMin UTC'
     '05_CollectionVariables' = 'Collection Name IsMasked'
     '06_Applications' = 'Name Version Manufacturer CI_ID DeploymentTypes Deployments DependentTS DependentDTs IsDeployed IsEnabled IsExpired IsSuperseded IsSuperseding Unused Categories FolderPath DateCreated DateLastModified'
-    '06_DeploymentTypes' = 'Application DeploymentType Technology Priority ExecutionContext RequiresLogOn UserInteraction PostInstallBehavior MaxExecuteTimeMin RunAs32Bit DetectionProvider MsiProductCode HasScriptDetection SupersedesCount'
+    '06_DeploymentTypes' = 'Application DeploymentType Technology Priority InstallCommand UninstallCommand ContentLocation ExecutionContext RequiresLogOn UserInteraction PostInstallBehavior MaxExecuteTimeMin RunAs32Bit DetectionProvider MsiProductCode HasScriptDetection Detection DetectionRule Requirements Dependencies SupersedesCount'
     '07_Deployments' = 'Software FeatureType Intent Collection CollectionID BroadTarget DeploymentTime Deadline Targeted Success InProgress Errors Unknown Other DeploymentID'
-    '08_Packages' = 'Name PackageID Version Manufacturer Language SourceDate LastRefresh ObjectPath'
-    '08_Programs' = 'Package PackageID Program DurationMin ProgramFlags'
+    '08_Packages' = 'Name PackageID Version Manufacturer Language PkgSourcePath SourceDate LastRefresh ObjectPath'
+    '08_Programs' = 'Package PackageID Program CommandLine DurationMin ProgramFlags'
     '09_TaskSequences' = 'Name PackageID BootImageID TsEnabled ReferencesCount LastRefresh ObjectPath'
     '09_TaskSequenceSteps' = 'TaskSequence Order Step Type Enabled ContinueOnError'
     '09_BootImages' = 'Name PackageID Architecture ImageOSVersion EnableLabShell LastRefresh'
@@ -242,7 +247,7 @@ $ReportFields = @{
     '10_WindowsServicingPlans' = 'Name AutoDeploymentID AutoDeploymentEnabled CollectionID LastRunTime LastErrorCode LastErrorTime'
     '10_ThirdPartyUpdateCatalogs' = 'Name CatalogID Vendor IsEnabled IsSubscribed'
     '11_ConfigurationItems' = 'Name CI_ID ModelName CIType_ID CIVersion IsUserDefined IsAssigned IsEnabled IsExpired ObjectPath DateCreated DateLastModified'
-    '11_ConfigurationItemSettings' = 'ConfigurationItem CI_ID Setting SettingType DataType HasDiscoveryScript HasRemediationScript RulesInCI'
+    '11_ConfigurationItemSettings' = 'ConfigurationItem CI_ID Setting SettingType DataType Location HasDiscoveryScript HasRemediationScript RulesInCI'
     '11_Baselines' = 'Name CI_ID CIVersion IsAssigned IsEnabled ObjectPath DateLastModified'
     '11_BaselineDeployments' = 'AssignmentName AssignmentID CollectionName TargetCollectionID ApplyToSubTargets Remediate Start Enabled'
     '12_AntimalwarePolicies' = 'Name SettingsID Priority AssignmentCount DateModified'
@@ -275,7 +280,10 @@ $HtmlPreviewLayout = @{
         Counts = [ordered]@{ NumberErrors = 'items with distribution errors'; NumberUnknown = 'with unknown results' }
         Note = 'Most errors and unknown results first.'
     }
-    '03_Devices' = @{ Columns = 'Name IsClient IsActive ClientVersion DeviceOS DeviceOSBuild LastActiveTime' }
+    '01_DistributionPoints' = @{ Columns = 'ServerName SiteCode IsPXE SupportUnknownMachines IsMulticast IsPullDP' }
+    '06_DeploymentTypes' = @{ Columns = 'Application DeploymentType Technology ExecutionContext UserInteraction DetectionProvider' }
+    '08_Programs' = @{ Columns = 'Package Program DurationMin ProgramFlags' }
+    '03_Devices' = @{ Columns = 'Name IsClient IsActive CoManaged ClientVersion DeviceOS DeviceOSBuild PrimaryUser LastActiveTime' }
     '05_Collections' = @{ Columns = 'Name CollectionID Type MemberCount LimitingCollection RefreshType'; SortBy = 'MemberCount'; Note = 'Largest collections first.' }
     '06_Applications' = @{ Columns = 'Name Version Manufacturer Deployments DependentTS DependentDTs Unused' }
     '07_Deployments' = @{
@@ -561,6 +569,9 @@ if ($QuickTest) { Write-Log ('Quick test: at most {0} rows per section. Counts d
 $OriginalLocation = Get-Location
 $createdDrive = $false
 $changedLocation = $false
+$changedQueryLimit = $false
+$originalQueryLimit = $null
+$QueryResultMaximum = 100000
 
 try {
 if (-not (Get-Module -Name ConfigurationManager)) {
@@ -619,6 +630,22 @@ if ($ProviderMachineName) {
 } else {
     Write-Log 'The connected SMS Provider could not be verified. CIM sections will be unavailable.' 'WARN'
 }
+
+# The module default (1000) silently truncates large result sets. The limit applies to this
+# PowerShell session only: raise it once the connection is verified and restore it in finally.
+if (Get-Command -Name Set-CMQueryResultMaximum -ErrorAction SilentlyContinue) {
+    if (Get-Command -Name Get-CMQueryResultMaximum -ErrorAction SilentlyContinue) {
+        try { $originalQueryLimit = [int](Get-CMQueryResultMaximum) }
+        catch { Write-Log ('Could not read the current query limit: {0}' -f (Get-ReportError $_)) 'WARN' }
+    }
+    if (-not $originalQueryLimit) { $originalQueryLimit = 1000 }
+    if ($originalQueryLimit -lt $QueryResultMaximum) {
+        Set-CMQueryResultMaximum -Maximum $QueryResultMaximum
+        $changedQueryLimit = $true
+        Write-Log ('Query limit raised from {0} to {1} for this session' -f $originalQueryLimit, $QueryResultMaximum)
+    }
+}
+else { Write-Log 'Set-CMQueryResultMaximum is unavailable. Results above the module default may be truncated.' 'WARN' }
 #endregion
 
 #region ---------- 01 Site infrastructure ----------
@@ -652,6 +679,10 @@ Invoke-Section -Area $A -Name '01_ComponentStatus' -RequiresCim -ScriptBlock {
 }
 Invoke-Section -Area $A -Name '01_SiteMaintenanceTasks' -RequiredCmdlets 'Get-CMSiteMaintenanceTask' -ScriptBlock {
     Get-CMSiteMaintenanceTask -SiteCode $SiteCode | ConvertTo-FlatObject
+}
+Invoke-Section -Area $A -Name '01_DistributionPoints' -RequiredCmdlets 'Get-CMDistributionPointInfo' -ScriptBlock {
+    # PXE, multicast and pull/peer flags matter when OSD moves to Autopilot or a separate PXE service.
+    Get-CMDistributionPointInfo | ConvertTo-FlatObject
 }
 Invoke-Section -Area $A -Name '01_DistributionPointGroups' -RequiredCmdlets 'Get-CMDistributionPointGroup' -ScriptBlock {
     Get-CMDistributionPointGroup | Select-Object Name, GroupID, Description, MemberCount, ContentCount, HasMember, CreatedBy, CreatedOn
@@ -745,7 +776,7 @@ Invoke-Section -Area $A -Name '03_Devices' -RequiredCmdlets 'Get-CMDevice' -Supp
     }
     $script:Devices | Select-Object Name, ResourceID, IsClient, IsActive, ClientActiveStatus, ClientVersion, DeviceOS,
         @{n = 'DeviceOSBuild'; e = { $script:OsBuilds[[string]$_.ResourceID] } }, Domain, ADSiteName, SiteCode,
-        IsVirtualMachine, UserName, DeviceOwner, @{n = 'LastActiveTime'; e = { Format-Value $_.LastActiveTime } },
+        CoManaged, IsVirtualMachine, PrimaryUser, UserName, DeviceOwner, @{n = 'LastActiveTime'; e = { Format-Value $_.LastActiveTime } },
         @{n = 'LastPolicyRequest'; e = { Format-Value $_.LastPolicyRequest } },
         @{n = 'LastDDR'; e = { Format-Value $_.LastDDR } }, @{n = 'LastHardwareScan'; e = { Format-Value $_.LastHardwareScan } },
         IsObsolete, IsBlocked, IsApproved, ClientCertType
@@ -755,9 +786,11 @@ $clients = @($script:Devices | Where-Object { $_.IsClient })
 $script:Kpi['Devices (visible All Systems records)'] = 'Unknown'
 $script:Kpi['Devices with client'] = 'Unknown'
 $script:Kpi['Active clients'] = 'Unknown'
+$script:Kpi['Co-managed devices (device list)'] = 'Unknown'
 if ($script:Devices.Count -and $script:SectionStatus['03_Devices'] -in @('OK', 'Partial')) {
     $script:Kpi['Devices (visible All Systems records)'] = $script:Devices.Count
     $script:Kpi['Devices with client'] = $clients.Count
+    $script:Kpi['Co-managed devices (device list)'] = @($script:Devices | Where-Object { $_.CoManaged }).Count
     $script:Kpi['Active clients'] = @($clients | Where-Object { $_.ClientActiveStatus -eq 1 -or $_.IsActive }).Count
 }
 Invoke-Section -Area $A -Name '03_ClientVersionSummary' -RequiresSection '03_Devices' -ScriptBlock {
@@ -918,7 +951,7 @@ Invoke-Section -Area $A -Name '05_CollectionVariables' -RequiresSection '05_Coll
 $A = 'Applications'
 $script:Apps = @()
 Invoke-Section -Area $A -Name '06_Applications' -RequiredCmdlets 'Get-CMApplication' -ScriptBlock {
-    $script:Apps = @(Get-CMApplication -Fast | Select-Object @sampleLimit | Where-Object { $_.IsLatest -ne $false })
+    $script:Apps = @(Get-CMApplication -Fast | Where-Object { $_.IsLatest -ne $false } | Select-Object @sampleLimit)
     $rows = @($script:Apps | ForEach-Object {
         [pscustomobject]@{
             Name             = $_.LocalizedDisplayName
@@ -1175,7 +1208,7 @@ Invoke-Section -Area $A -Name '10_SUDeploymentPackages' -RequiredCmdlets 'Get-CM
     Get-CMSoftwareUpdateDeploymentPackage | Select-Object Name, PackageID, PkgSourcePath, PackageSize, @{n = 'LastRefresh'; e = { Format-Value $_.LastRefreshTime } }
 }
 Invoke-Section -Area $A -Name '10_SubscribedProductsAndClassifications' -RequiredCmdlets 'Get-CMSoftwareUpdateCategory' -ScriptBlock {
-    Get-CMSoftwareUpdateCategory | Select-Object @sampleLimit | Where-Object { $_.IsSubscribed } |
+    Get-CMSoftwareUpdateCategory | Where-Object { $_.IsSubscribed } | Select-Object @sampleLimit |
         Select-Object @{n = 'Type'; e = { $_.CategoryTypeName } }, @{n = 'Name'; e = { $_.LocalizedCategoryInstanceName } } | Sort-Object Type, Name
 }
 Invoke-Section -Area $A -Name '10_SUSyncStatus' -RequiredCmdlets 'Get-CMSoftwareUpdateSyncStatus' -ScriptBlock {
@@ -1276,7 +1309,7 @@ Invoke-Section -Area $A -Name '12_FirewallPolicies' -RequiredCmdlets 'Get-CMWind
 $configurationPolicyCommand = Get-Command -Name Get-CMConfigurationPolicy -ErrorAction SilentlyContinue
 $script:ConfigurationPolicies = @()
 Invoke-Section -Area $A -Name '12_AllConfigurationPolicies' -RequiresCim:(-not $configurationPolicyCommand) -ScriptBlock {
-    $script:ConfigurationPolicies = @(if ($configurationPolicyCommand) { Get-CMConfigurationPolicy -Fast | Select-Object @sampleLimit | Where-Object { $_.IsLatest -ne $false } }
+    $script:ConfigurationPolicies = @(if ($configurationPolicyCommand) { Get-CMConfigurationPolicy -Fast | Where-Object { $_.IsLatest -ne $false } | Select-Object @sampleLimit }
                                      else { Get-SmsInstance -ClassName 'SMS_ConfigurationPolicy' -Filter 'IsLatest=1' })
     $script:ConfigurationPolicies |
         Select-Object @{n = 'Name'; e = { $_.LocalizedDisplayName } }, CI_ID, ModelName, @{n = 'Categories'; e = { Format-Value $_.LocalizedCategoryInstanceNames } },
@@ -1369,10 +1402,10 @@ Invoke-Section -Area $A -Name '13_BitLockerVolumeStatus' -RequiresCim -SuppressC
 #region ---------- 14 Co-management and cloud ----------
 $A = 'Co-management'
 Invoke-Section -Area $A -Name '14_CoManagementPolicy' -RequiredCmdlets 'Get-CMConfigurationPolicy' -ScriptBlock {
-    $policies = @(Get-CMConfigurationPolicy -Fast | Select-Object @sampleLimit | Where-Object {
+    $policies = @(Get-CMConfigurationPolicy -Fast | Where-Object {
         $_.CategoryInstance_UniqueIDs -contains 'SettingsAndPolicy:SMS_CoManagementSettings' -or
         $_.LocalizedDisplayName -in @('CoMgmtSettingsProd', 'CoMgmtSettingsPilot')
-    })
+    } | Select-Object @sampleLimit)
     foreach ($policy in $policies) {
         try { $fullPolicy = Get-CMConfigurationPolicy -Id $policy.CI_ID }
         catch { Add-SectionIssue ('Co-management policy {0}: {1}' -f $policy.CI_ID, (Get-ReportError $_)); continue }
@@ -1537,9 +1570,10 @@ Invoke-Section -Area $A -Name '17_LocalAdmin_Traces' -ScriptBlock {
     $hits
 }
 Invoke-Section -Area $A -Name '17_HardwareInventoryClasses' -RequiresCim -ScriptBlock {
-    $classes = @(Get-CimClass -CimSession $script:Cim -Namespace $script:Namespace -ClassName 'SMS_G_System_*' -ErrorAction Stop |
-        Select-Object @sampleLimit | Sort-Object CimClassName)
     $pattern = '(?i)ADMIN|LOCALGROUP|LOCAL_GROUP|GROUPMEMBER|GROUP_MEMBER|LAPS'
+    # Candidate classes first, so a QuickTest sample still covers them.
+    $classes = @(Get-CimClass -CimSession $script:Cim -Namespace $script:Namespace -ClassName 'SMS_G_System_*' -ErrorAction Stop |
+        Sort-Object @{ Expression = { $_.CimClassName -match $pattern }; Descending = $true }, CimClassName | Select-Object @sampleLimit)
     foreach ($cl in $classes) {
         $isAdmin = $cl.CimClassName -match $pattern
         $count = $null
@@ -1561,7 +1595,13 @@ Invoke-Section -Area $A -Name '17_HardwareInventoryClasses' -RequiresCim -Script
 #endregion
 }
 finally {
-    try { if ($changedLocation) { Set-Location -LiteralPath $OriginalLocation.Path } }
+    try {
+        if ($changedQueryLimit) {
+            try { Set-CMQueryResultMaximum -Maximum $originalQueryLimit; Write-Log ('Query limit restored to {0}' -f $originalQueryLimit) }
+            catch { Write-Log ('Could not restore the query limit to {0}: {1}' -f $originalQueryLimit, (Get-ReportError $_)) 'WARN' }
+        }
+        if ($changedLocation) { Set-Location -LiteralPath $OriginalLocation.Path }
+    }
     finally {
         if ($script:Cim) { Remove-CimSession $script:Cim -ErrorAction SilentlyContinue }
         if ($createdDrive) { Remove-PSDrive -Name $SiteCode -PSProvider CMSite -Scope Script -ErrorAction SilentlyContinue }
