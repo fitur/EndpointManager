@@ -119,8 +119,18 @@ space is in the label. A value of `n/a`, `None` or nothing counts as missing.
 is not given. If both are given and differ, or the file holds any other value, the run stops.
 Other fields in the file are not read.
 
-Markdown escapes are not undone, so write the detection string exactly as it should be
-matched, with single backslashes.
+Values may be written in escaped Markdown form, as a Markdown editor saves them, and the
+escapes are then undone:
+
+```
+* Detection string            **HKEY\_LOCAL\_MACHINE\\SOFTWARE\\Wow6432Node\\BankID\\BankID Security Application\\Version = 7.19.101.3096**
+```
+
+reads as `HKEY_LOCAL_MACHINE\SOFTWARE\Wow6432Node\BankID\BankID Security Application\Version = 7.19.101.3096`.
+A value counts as escaped only when every backslash in it comes before ASCII punctuation
+(`\\`, `\_`, `\{` and so on). A value with a single backslash before a letter or digit, such
+as `HKLM\Software\...\{GUID}`, is read exactly as written, so both forms work. Don't mix the
+two in one value.
 
 The package must hold one of the two files, never both. In the `.md` file a label that occurs
 twice stops the run. So does a declared detection type that disagrees with what the detection

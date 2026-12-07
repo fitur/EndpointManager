@@ -199,9 +199,9 @@
         -DeadlineTime  (Get-Date "2026-09-08 17:00")
 
 .NOTES
-    Version:        3.1.0
+    Version:        3.1.1
     Creation Date:  2026-05-07
-    Last Updated:   2026-11-03
+    Last Updated:   2026-12-07
     Author:         Peter Olausson
     Contact:        fitur@duck.com
 
@@ -213,6 +213,12 @@
     copies in the export and import scripts lack. It was deliberately not synced to them.
 
     CHANGELOG
+
+        3.1.1 - 2026-12-07
+            Markdown escapes in ApplicationInformation.md are undone when the value is written
+            in escaped form, as a Markdown editor saves it: HKEY\_LOCAL\_MACHINE\\SOFTWARE
+            used to be refused as a doubled backslash. A value with a backslash before a
+            letter or digit is taken as written by hand and kept as it is.
 
         3.1.0 - 2026-11-03
             Fixes from a review of 3.0.2. The package may now carry ApplicationInformation.md
@@ -1362,9 +1368,12 @@ function Get-AppInfoMarkdownValue {
     .DESCRIPTION
         Each value is the bold text at the end of a bullet line:
           * Application - Name          **7Zip**
-        Markdown backslash escapes are deliberately not undone: a detection path such as
-        ...\Uninstall\{GUID} would lose its backslash before the brace. A label that occurs
-        more than once throws, since picking one of the values would be a guess.
+        A value written by a Markdown editor carries backslash escapes, such as
+        HKEY\_LOCAL\_MACHINE\\SOFTWARE. Those are undone only when every backslash in the
+        value starts an escape (a backslash before ASCII punctuation). A value written by hand
+        has backslashes before letters, such as ...\Uninstall\{GUID}, and is kept as it is,
+        so the backslash before the brace survives. A label that occurs more than once throws,
+        since picking one of the values would be a guess.
     #>
     [OutputType([string])]
     param (
@@ -1377,6 +1386,13 @@ function Get-AppInfoMarkdownValue {
     }
     if ($found.Count -eq 0) { return $null }
     $value = $found[0].Groups[1].Value.Trim()
+    # CommonMark: a backslash before ASCII punctuation is an escape. A value made only of
+    # escapes and plain characters is the escaped form, so undo the escapes; a value with any
+    # other backslash is the literal form and is returned unchanged.
+    $escapable = '[!-/:-@\[-`{-~]'
+    if ($value.Contains('\') -and $value -match "^(?:[^\\]|\\$escapable)*$") {
+        $value = $value -replace "\\($escapable)", '$1'
+    }
     return ($value -in "", "n/a", "None") ? $null : $value
 }
 
