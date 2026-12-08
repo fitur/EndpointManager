@@ -199,9 +199,9 @@
         -DeadlineTime  (Get-Date "2026-09-08 17:00")
 
 .NOTES
-    Version:        3.1.1
+    Version:        3.1.2
     Creation Date:  2026-05-07
-    Last Updated:   2026-12-07
+    Last Updated:   2026-12-08
     Author:         Peter Olausson
     Contact:        fitur@duck.com
 
@@ -213,6 +213,13 @@
     copies in the export and import scripts lack. It was deliberately not synced to them.
 
     CHANGELOG
+
+        3.1.2 - 2026-12-08
+            ApplicationInformation.txt from older packages labels the commands "Intune Install
+            command" and "Intune Uninst command"; both are now read, and such a package no
+            longer stops with missing install and uninstall commands. A detection value in
+            double quotes, such as = "Installed", is compared without the quotes - the rule
+            used to look for the quotes in the registry and never detect.
 
         3.1.1 - 2026-12-07
             Markdown escapes in ApplicationInformation.md are undone when the value is written
@@ -1541,6 +1548,8 @@ function ConvertFrom-DetectionRule {
         $valueName = $Matches[2].Trim()
         $operator  = $Matches[3]
         $detValue  = $Matches[4].Trim()
+        # A value in double quotes ("Installed") is the value without them; the registry holds no quotes
+        if ($detValue -match '^"(.*)"$') { $detValue = $Matches[1] }
 
         $isVersion = ($operator -in ">=", "<=", ">", "<") -or
                      ($operator -eq "=" -and $detValue -match "^\d+(\.\d+){1,3}$")
@@ -1575,6 +1584,8 @@ function ConvertFrom-DetectionRule {
         $filePath = $Matches[1].Trim()
         $operator = $Matches[2]
         $detValue = $Matches[3].Trim()
+        # A value in double quotes ("Installed") is the value without them; the registry holds no quotes
+        if ($detValue -match '^"(.*)"$') { $detValue = $Matches[1] }
 
         $isVersion = ($operator -in ">=", "<=", ">", "<") -or
                      ($operator -eq "=" -and $detValue -match "^\d+(\.\d+){1,3}$")
@@ -2536,8 +2547,9 @@ try {
         $vendor       = Get-AppInfoValue -Content $appInfo -Label "Application - Vendor"
         $appName      = Get-AppInfoValue -Content $appInfo -Label "Application - Name"
         $appVersion   = Get-AppInfoValue -Content $appInfo -Label "Application - Version"
-        $installCmd   = Get-AppInfoValue -Content $appInfo -Label "Install command"
-        $uninstallCmd = Get-AppInfoValue -Content $appInfo -Label "Uninstall command"
+        # Older packages label the commands "Intune Install command" and "Intune Uninst command"
+        $installCmd   = Get-AppInfoValue -Content $appInfo -Label "(?:Intune )?Install command"
+        $uninstallCmd = Get-AppInfoValue -Content $appInfo -Label "(?:Intune )?Uninst(?:all)? command"
         $diskSpace    = Get-AppInfoValue -Content $appInfo -Label "Estimated Disk Space"
 
         # Detection method may be declared as REG, MSI or FILE - use whichever is present

@@ -61,6 +61,9 @@ DetectionMethod.(REG).: HKLM\Software\<COMPANY>\IgorPavlov 7Zip 26.02 x64 = Inst
 Estimated Disk Space..: 15 MB
 ```
 
+Older packages label the commands `Intune Install command` and `Intune Uninst command`; both
+spellings work.
+
 ### Detection rules
 
 | Type | Example |
@@ -72,7 +75,7 @@ Estimated Disk Space..: 15 MB
 
 The script expands `HKLM`, `HKCR` and `HKCC`. It refuses `HKCU` and `HKU` because detection
 runs as the system account. A file rule must compare a version, and a path may not contain a
-doubled backslash. If the declared detection type doesn't match the rule, the run stops.
+doubled backslash. Quotes around a value (`= "Installed"`) are ignored. If the declared detection type doesn't match the rule, the run stops.
 
 ## Authentication
 
