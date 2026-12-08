@@ -477,8 +477,13 @@ is empty when the runs can be compared.
 ### Audit actors
 
 `-IncludeAuditActor` adds one more thing to the change set: for every **added** or
-**modified** policy, an `auditActors` list of the Intune audit events in the window since
-the previous run whose resources point at that policy.
+**modified** policy, an `auditActors` list of the Intune audit events of the **last 30
+days** whose resources point at that policy.
+
+- **Every change of the last 30 days, nothing else.** The window is always 30 days back
+  from the run, however recent the previous run is, and every page of the audit log in
+  that window is read. Only events that changed something are kept: reads (`Get`,
+  `Search`) and failed attempts are left out.
 
 - **No new Entra permission.** The audit log sits behind `DeviceManagementApps.Read.All`,
   which the app already needs for app protection and app configuration policies.

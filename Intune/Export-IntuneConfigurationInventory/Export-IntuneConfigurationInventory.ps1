@@ -103,13 +103,30 @@
     a Keychain to prompt against. A PFX is itself a credential, unlike a thumbprint, and does
     not belong in a synchronised folder (OneDrive, Dropbox) or in version control.
 
-    Version:        1.17.1
+    Version:        1.18.0
     Creation Date:  2026-07-30
-    Last Updated:   2026-11-23
+    Last Updated:   2026-12-08
     Author:         Peter Olausson
     Contact:        fitur@duck.com
 
     CHANGELOG
+
+        1.18.0 - 2026-12-08
+            -OutputDirectory accepts '~' and relative paths. '~/Downloads' used to fail (or
+            land in a folder literally named '~'), because the files are written with .NET
+            methods that do not expand '~' and resolve relative paths against the process
+            working directory instead of the PowerShell location. The folder is now resolved
+            to an absolute path once, before anything is written. Applies to outputDirectory
+            in the customer file too.
+
+            -IncludeAuditActor reads every change of the last 30 days. The window no longer
+            starts at the previous run, so a run the day after another still shows the last
+            month's changes; the 20-page cap (4000 events) is gone; failed write attempts are
+            left out alongside reads, since they changed nothing.
+
+            CHANGED OUTPUT: _auditevents_ and auditActors can hold more events than before
+            (always 30 days) and no longer hold failed attempts. windowStartUtc is always 30
+            days before the run. No ConfigurationHash moves.
 
         1.17.1 - 2026-11-23
             Follow-up fixes (W48). No change in output for an unchanged tenant.
@@ -354,8 +371,10 @@ param(
     # which the other areas do not; without it the switch warns and the export is unaffected.
     [switch]$IncludeDeviceInventory,
 
-    # Fetch Intune audit events for the window since the previous run and attach the actor
-    # (person or automation) to added/modified policies in the change set. Without the switch
+    # Fetch every Intune audit event of the last 30 days that made a change (successful
+    # Create/Patch/Delete/Action/(Set|Remove)Reference; reads and failed attempts are left
+    # out) and attach the actor (person or automation) to added/modified policies in the
+    # change set. Without the switch
     # no auditEvents call is made at all - not "fetch and filter out". Needs no new Entra
     # permission: the audit log sits behind DeviceManagementApps.Read.All, which the app
     # already has. actor.ipAddress / userId / userPermissions are never written to disk.
@@ -1985,7 +2004,9 @@ function Get-AuditEventWindow {
         Intune audit events since $Since, projected down to (who, when, what, which resource)
         as each page is read. The raw events never leave this function - in particular
         actor.ipAddress, actor.userId, actor.userPermissions and resources[].modifiedProperties
-        are dropped here and never reach disk. Only writes are kept; Get/Search are reads.
+        are dropped here and never reach disk. Only changes are kept: Get/Search are reads,
+        and a write whose activityResult is a failure changed nothing. Every page is read;
+        $MaxPages = 0 (the default) means no limit.
         A 403 (or any other failure) is treated like a skipped area: warn, return nothing,
         let the export finish. Returns a flat list, comma-guarded like Get-GraphCollection.
     #>
@@ -1993,7 +2014,8 @@ function Get-AuditEventWindow {
     [OutputType([object[]])]
     param(
         [Parameter(Mandatory)][datetime]$Since,
-        [int]$MaxPages = 20
+        [ValidateRange(0, [int]::MaxValue)]
+        [int]$MaxPages = 0
     )
 
     $projected = [System.Collections.Generic.List[object]]::new()
@@ -2008,7 +2030,7 @@ function Get-AuditEventWindow {
     $uri = 'https://graph.microsoft.com/v1.0/deviceManagement/auditEvents?$filter={0}&$orderby={1}&$top=200' -f $filter, $orderBy
 
     $page = 0
-    while (-not [string]::IsNullOrWhiteSpace($uri) -and $page -lt $MaxPages) {
+    while (-not [string]::IsNullOrWhiteSpace($uri) -and ($MaxPages -eq 0 -or $page -lt $MaxPages)) {
         $page++
         try {
             $response = Invoke-GraphRequest -Uri $uri
@@ -2025,6 +2047,12 @@ function Get-AuditEventWindow {
 
             $operation = [string](Get-ObjectProperty -InputObject $auditEvent -Name 'activityOperationType')
             if ($operation -notin $writeOperations) { continue }
+
+            # A failed attempt changed nothing. Intune writes 'Success' for a change that went
+            # through; anything naming a failure is left out. An empty result is kept, since the
+            # change cannot be ruled out.
+            $result = [string](Get-ObjectProperty -InputObject $auditEvent -Name 'activityResult')
+            if ($result -match 'fail|error|denied') { continue }
 
             $actor = Get-ObjectProperty -InputObject $auditEvent -Name 'actor'
             $upn = [string](Get-ObjectProperty -InputObject $actor -Name 'userPrincipalName')
@@ -2055,7 +2083,7 @@ function Get-AuditEventWindow {
                 activityDateTime      = ConvertTo-StableDateString -Value (Get-ObjectProperty -InputObject $auditEvent -Name 'activityDateTime')
                 activityType          = [string](Get-ObjectProperty -InputObject $auditEvent -Name 'activityType')
                 activityOperationType = $operation
-                activityResult        = [string](Get-ObjectProperty -InputObject $auditEvent -Name 'activityResult')
+                activityResult        = $result
                 actor                 = [ordered]@{
                     mode                   = $actorMode
                     userPrincipalName      = $upn
@@ -3272,6 +3300,14 @@ if ([string]::IsNullOrWhiteSpace($OutputDirectory)) {
     $OutputDirectory = -not [string]::IsNullOrWhiteSpace($PSScriptRoot) ? $PSScriptRoot : (Get-Location).Path
 }
 
+# Turn the folder into an absolute file-system path once, here. The files are written with
+# .NET methods ([System.IO.File], ZipFile, GetFullPath), which know nothing about PowerShell:
+# '~/Downloads' was taken as a folder literally named '~' under the process working directory,
+# and a relative path was resolved against that directory rather than the PowerShell location.
+# Both failed or landed in the wrong place. The PowerShell resolver expands '~', resolves
+# relative paths against the current location and accepts a folder that does not exist yet.
+$OutputDirectory = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputDirectory)
+
 # The output folder, wherever it came from (parameter, customer file or the script folder),
 # may sit inside a git checkout. The repository's .gitignore covers *.csv but not the
 # manifest, the change set or the sidecar archive. Say so rather than write a tenant's
@@ -3323,25 +3359,12 @@ if (Test-Path -LiteralPath $runDirectory) {
     Write-Warning ('A run folder for this minute already exists - using "{0}" instead.' -f $folderStamp)
 }
 
-# Audit-event window start: the previous run's UTC timestamp. Resolved here, before the new
-# run folder exists, so Get-RunContext does not read the folder we are about to create as the
-# current run. No previous run, or an unreadable one - fall back to 30 days.
+# Audit-event window start: always the last 30 days, whenever the previous run was. A window
+# that started at the previous run left out every change made before it, so a run made the
+# day after another showed almost nothing.
 $auditSince = $null
 if ($IncludeAuditActor) {
     $auditSince = (Get-Date).ToUniversalTime().AddDays(-30)
-    $priorRun = Get-LatestRunFolder -TenantDirectory $tenantRoot
-    if ($null -ne $priorRun) {
-        try {
-            $priorStamp = ConvertTo-StableDateString -Value (Get-ObjectProperty -InputObject (Get-RunContext -Path $priorRun.FullName).Manifest -Name 'runTimestampUtc')
-            if (-not [string]::IsNullOrWhiteSpace($priorStamp)) {
-                $auditSince = [datetimeoffset]::Parse($priorStamp, [cultureinfo]::InvariantCulture,
-                    [System.Globalization.DateTimeStyles]::RoundtripKind).UtcDateTime
-            }
-        }
-        catch [System.Exception] {
-            Write-Warning ('Could not read the previous run''s timestamp ({0}); auditing the last 30 days instead.' -f $PSItem.Exception.Message)
-        }
-    }
     Write-Verbose ('Audit-event window starts {0:o}' -f $auditSince)
 }
 
@@ -3776,7 +3799,7 @@ if ($IncludeDeviceInventory -and $deviceInventory.Count -gt 0) {
     Write-Verbose ('Device inventory for {0} device(s): {1}' -f $deviceInventory.Count, $deviceInventoryPath)
 }
 
-# Audit events for the window since the previous run. The projection in Get-AuditEventWindow
+# Audit events of the last 30 days. The projection in Get-AuditEventWindow
 # has already dropped every raw field; only (who, when, what, which resource) is left. The
 # comparison reads this file from disk and correlates it - it never calls Graph itself. The
 # file is written even when empty: its absence means "not fetched", not "no changes". A 403
