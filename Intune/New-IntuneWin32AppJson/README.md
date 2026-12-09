@@ -172,6 +172,7 @@ With this entry the app is named `7-Zip 26.02`. Without one, it is named
 | `-MinimumWindowsRelease` | `W11_21H2` | Minimum OS version |
 | `-DescriptionsPath` | repo copy | Path or URL to the descriptions file |
 | `-Owner` | env var | Owner shown on the app |
+| `-Developer` | `Advania` | Developer shown on the app |
 | `-CustomerConfigPath` / `-CustomerName` | — | Credentials for several tenants |
 | `-CertificateThumbprint` / `-CertificateStoreLocation` | — / `CurrentUser` | Certificate from the OS store |
 | `-CertificatePath` / `-CertificatePassword` | — | Certificate from a PFX file |
