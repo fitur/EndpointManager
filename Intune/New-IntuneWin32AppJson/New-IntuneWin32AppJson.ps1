@@ -205,9 +205,9 @@
         -DeadlineTime  (Get-Date "2026-09-08 17:00")
 
 .NOTES
-    Version:        3.2.0
+    Version:        3.2.1
     Creation Date:  2026-05-07
-    Last Updated:   2026-12-09
+    Last Updated:   2026-12-11
     Author:         Peter Olausson
     Contact:        fitur@duck.com
 
@@ -219,6 +219,12 @@
     copies in the export and import scripts lack. It was deliberately not synced to them.
 
     CHANGELOG
+
+        3.2.1 - 2026-12-11
+            A detection string in ApplicationInformation.md written as ...\Uninstall\\{GUID}\...
+            is read as ...\Uninstall\{GUID}\... It used to be refused as a doubled backslash. A
+            Markdown editor that escapes only what it must leaves \S as it is but writes \{ as
+            \\{, so such a value mixes both forms.
 
         3.2.0 - 2026-12-09
             Every app is published with Advania as Developer. Added -Developer, which
@@ -1401,8 +1407,10 @@ function Get-AppInfoMarkdownValue {
         HKEY\_LOCAL\_MACHINE\\SOFTWARE. Those are undone only when every backslash in the
         value starts an escape (a backslash before ASCII punctuation). A value written by hand
         has backslashes before letters, such as ...\Uninstall\{GUID}, and is kept as it is,
-        so the backslash before the brace survives. A label that occurs more than once throws,
-        since picking one of the values would be a guess.
+        so the backslash before the brace survives. In such a value only an escaped backslash
+        before punctuation is undone: an editor that escapes only what it must writes
+        ...\Uninstall\\{GUID}, which is read as ...\Uninstall\{GUID}. A label that occurs
+        more than once throws, since picking one of the values would be a guess.
     #>
     [OutputType([string])]
     param (
@@ -1416,11 +1424,16 @@ function Get-AppInfoMarkdownValue {
     if ($found.Count -eq 0) { return $null }
     $value = $found[0].Groups[1].Value.Trim()
     # CommonMark: a backslash before ASCII punctuation is an escape. A value made only of
-    # escapes and plain characters is the escaped form, so undo the escapes; a value with any
-    # other backslash is the literal form and is returned unchanged.
+    # escapes and plain characters is the escaped form, so undo the escapes. A value with any
+    # other backslash is the literal form; there only \\ before punctuation is undone, since a
+    # path never holds a doubled backslash and an editor writes \{ as \\{ while leaving \S
+    # alone. A doubled backslash before a letter stays, for the detection rule to refuse.
     $escapable = '[!-/:-@\[-`{-~]'
     if ($value.Contains('\') -and $value -match "^(?:[^\\]|\\$escapable)*$") {
         $value = $value -replace "\\($escapable)", '$1'
+    }
+    elseif ($value.Contains('\\')) {
+        $value = $value -replace "\\\\(?=$escapable)", '\'
     }
     return ($value -in "", "n/a", "None") ? $null : $value
 }
