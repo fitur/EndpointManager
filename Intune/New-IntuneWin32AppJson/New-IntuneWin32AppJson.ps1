@@ -117,6 +117,10 @@
     Owner recorded on the app in Intune. Falls back to $env:INTUNE_APP_OWNER, and is left
     empty when neither is set.
 
+.PARAMETER Developer
+    Developer recorded on the app in Intune. Defaults to Advania, so every app the script
+    publishes carries it.
+
 .PARAMETER CustomerConfigPath
     Path to a local JSON file holding credentials for several customers. When supplied, the
     customer's tenant ID, client ID, secret and optionally assignment group, owner and
@@ -201,7 +205,7 @@
         -DeadlineTime  (Get-Date "2026-09-08 17:00")
 
 .NOTES
-    Version:        3.1.3
+    Version:        3.2.0
     Creation Date:  2026-05-07
     Last Updated:   2026-12-09
     Author:         Peter Olausson
@@ -215,6 +219,11 @@
     copies in the export and import scripts lack. It was deliberately not synced to them.
 
     CHANGELOG
+
+        3.2.0 - 2026-12-09
+            Every app is published with Advania as Developer. Added -Developer, which
+            defaults to "Advania"; the value is passed to Add-IntuneWin32App and written to
+            the JSON artifact, where developer used to be empty.
 
         3.1.3 - 2026-12-09
             An ApplicationInformation.md with Architecture x86 gives the requirement x64x86
@@ -534,6 +543,10 @@ param (
     # variable is set, which matches the module's own default.
     [Parameter()]
     [string]$Owner = $env:INTUNE_APP_OWNER,
+
+    # Developer shown on the app in Intune.
+    [Parameter()]
+    [string]$Developer = "Advania",
 
     # Local JSON file holding per-customer credentials. When supplied, the customer is
     # selected (prompted for unless -CustomerName is given) and its values populate the
@@ -2669,7 +2682,7 @@ try {
         "privacyInformationUrl"   = $null
         "informationUrl"          = $null
         "owner"                   = $Owner
-        "developer"               = ""
+        "developer"               = $Developer
         "notes"                   = $appNotes
         "uploadState"             = 1
         "publishingState"         = "published"
@@ -2880,6 +2893,7 @@ else {
                 -Description          $appDescription `
                 -Publisher            $vendor `
                 -Owner                $Owner `
+                -Developer            $Developer `
                 -AppVersion           $appVersion `
                 -Notes                $appNotes `
                 -InstallCommandLine   $installCmd `
