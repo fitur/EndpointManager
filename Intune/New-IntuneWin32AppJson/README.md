@@ -44,7 +44,9 @@ The script reads the bold value on each bullet line:
 
 - The script undoes Markdown escapes (`\_`, `\\`) when every backslash in a value is an escape.
   A hand-written value such as `HKLM\Software\App = Installed` is read exactly as written.
-- `Architecture` sets the architecture requirement unless you pass `-Architecture`.
+- `Architecture` is the package's architecture and sets the requirement unless you pass
+  `-Architecture`. `x86` gives `x64x86`, so a 32-bit app installs on 64-bit Windows too.
+  `x64` and `arm64` are used as they are.
 - A value of `n/a` or `None` counts as missing. A label that appears twice stops the run.
 
 ### ApplicationInformation.txt
