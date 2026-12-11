@@ -15,7 +15,8 @@
     (declared as DetectionMethod.(REG), DetectionMethod.(MSI) or DetectionMethod.(FILE)),
     or in ApplicationInformation.md (Detection type REG, MSI or FILE and a Detection string):
       Registry : HKEY_LOCAL_MACHINE\...\KeyPath\ValueName >= 1.0.0
-                 Short hives HKLM, HKCR and HKCC are also accepted. HKCU and HKU are refused,
+                 A ValueName of (Default) or (Standard) is the key's default value and is
+                 sent with an empty value name. Short hives HKLM, HKCR and HKCC are also accepted. HKCU and HKU are refused,
                  since the app is detected as the system account.
       File     : %ProgramFiles%\App\file.exe >= 1.0.0
       MSI      : {ProductCode-GUID}
@@ -205,7 +206,7 @@
         -DeadlineTime  (Get-Date "2026-09-08 17:00")
 
 .NOTES
-    Version:        3.2.1
+    Version:        3.2.2
     Creation Date:  2026-05-07
     Last Updated:   2026-12-11
     Author:         Peter Olausson
@@ -219,6 +220,12 @@
     copies in the export and import scripts lack. It was deliberately not synced to them.
 
     CHANGELOG
+
+        3.2.2 - 2026-12-11
+            A registry detection string whose value name is (Default), or (Standard) as the
+            Swedish regedit shows it, is sent with an empty value name, which is how Intune
+            reads the key's default value. The literal name "(Default)" used to be sent, and
+            the rule looked for a value with that name and never detected.
 
         3.2.1 - 2026-12-11
             A detection string in ApplicationInformation.md written as ...\Uninstall\\{GUID}\...
@@ -1581,6 +1588,9 @@ function ConvertFrom-DetectionRule {
     if ($DetectionString -match "^(HKEY_.+)\\([^\\]+?)\s*(>=|=|<=|>|<)\s*(.+)$") {
         $keyPath   = $Matches[1]
         $valueName = $Matches[2].Trim()
+        # "(Default)" is how regedit shows the key's unnamed value ("(Standard)" in Swedish).
+        # Intune reads that value when Value name is empty; the literal name finds nothing.
+        if ($valueName -in "(Default)", "(Standard)") { $valueName = "" }
         $operator  = $Matches[3]
         $detValue  = $Matches[4].Trim()
         # A value in double quotes ("Installed") is the value without them; the registry holds no quotes
@@ -1725,11 +1735,14 @@ function New-IntuneDetectionRuleObject {
     switch ($dr.'@odata.type') {
 
         "#microsoft.graph.win32LobAppRegistryDetection" {
+            # An empty value name is the key's default value. The module refuses an empty
+            # -ValueName but leaves valueName empty when the parameter is left out.
+            $valueNameArg = $dr.valueName ? @{ ValueName = $dr.valueName } : @{}
             switch ($dr.detectionType) {
                 "version" {
                     return New-IntuneWin32AppDetectionRuleRegistry -VersionComparison `
                         -KeyPath                   $dr.keyPath `
-                        -ValueName                 $dr.valueName `
+                        @valueNameArg `
                         -Check32BitOn64System      $false `
                         -VersionComparisonOperator $dr.operator `
                         -VersionComparisonValue    $dr.detectionValue
@@ -1737,7 +1750,7 @@ function New-IntuneDetectionRuleObject {
                 "string" {
                     return New-IntuneWin32AppDetectionRuleRegistry -StringComparison `
                         -KeyPath                  $dr.keyPath `
-                        -ValueName                $dr.valueName `
+                        @valueNameArg `
                         -Check32BitOn64System     $false `
                         -StringComparisonOperator $dr.operator `
                         -StringComparisonValue    $dr.detectionValue

@@ -77,7 +77,8 @@ spellings work.
 
 The script expands `HKLM`, `HKCR` and `HKCC`. It refuses `HKCU` and `HKU` because detection
 runs as the system account. A file rule must compare a version, and a path may not contain a
-doubled backslash. Quotes around a value (`= "Installed"`) are ignored. If the declared detection type doesn't match the rule, the run stops.
+doubled backslash. Quotes around a value (`= "Installed"`) are ignored. A value name of `(Default)` or `(Standard)`, as regedit shows the key's
+unnamed value, is sent as an empty value name, which is how Intune reads the default value. If the declared detection type doesn't match the rule, the run stops.
 
 ## Authentication
 
