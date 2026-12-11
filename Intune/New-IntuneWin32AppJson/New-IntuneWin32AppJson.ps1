@@ -78,9 +78,11 @@
     without one it is "<Vendor> <Name> <Version>" (IgorPavlov 7Zip 26.02).
 
 .PARAMETER Architecture
-    Architecture requirement sent to Intune. Defaults to x64. When not given, the
-    Architecture of an ApplicationInformation.md (x64, x86 or arm64) is used instead; a
-    value given here must agree with it.
+    Architecture requirement sent to Intune: the Windows architectures the app may install
+    on. Defaults to x64. When not given, the Architecture of an ApplicationInformation.md
+    decides it: x64 gives x64, arm64 gives arm64, and x86 gives x64x86, since a 32-bit
+    package runs on 64-bit Windows too. A value given here must suit the file's: x86, x64x86
+    or AllWithARM64 for an x86 package, and the same value for x64 and arm64.
 
 .PARAMETER MinimumWindowsRelease
     Minimum supported Windows release sent to Intune. Defaults to W11_21H2, the
@@ -222,6 +224,13 @@
             Every app is published with Advania as Developer. Added -Developer, which
             defaults to "Advania"; the value is passed to Add-IntuneWin32App and written to
             the JSON artifact, where developer used to be empty.
+
+        3.1.3 - 2026-12-09
+            An ApplicationInformation.md with Architecture x86 gives the requirement x64x86
+            instead of x86. The file states the package's architecture, but Intune's
+            requirement is the device's: an x86 requirement left the app out on every 64-bit
+            Windows device. An explicit -Architecture x86 or AllWithARM64 is still accepted
+            for such a package.
 
         3.1.2 - 2026-12-08
             ApplicationInformation.txt from older packages labels the commands "Intune Install
@@ -2540,19 +2549,26 @@ try {
         }
         $detectionMethod = Get-AppInfoMarkdownValue -Content $appInfo -Label "Detection string"
 
-        # The package states its architecture; -Architecture, which defaults to x64, would
-        # otherwise ignore it and upload an x86 or arm64 build with an x64 requirement. An
-        # explicit -Architecture must agree with the file, and an unknown value is not guessed at.
+        # The file states the architecture of the package's binaries, while Intune's requirement
+        # is the architecture of the device's Windows. A 32-bit (x86) package runs on 64-bit
+        # Windows too, so it gets x64x86: an x86-only requirement leaves every x64 device out.
+        # x64 and arm64 packages need that Windows. An explicit -Architecture must be one the
+        # package can run on, and an unknown value in the file is not guessed at.
         $fileArchitecture = Get-AppInfoMarkdownValue -Content $appInfo -Label "Architecture"
         if ($fileArchitecture) {
-            if ($fileArchitecture -notin "x64", "x86", "arm64") {
+            $compatibleArchitectures = @{
+                "x64"   = @("x64")
+                "x86"   = @("x64x86", "x86", "AllWithARM64")
+                "arm64" = @("arm64")
+            }[$fileArchitecture.ToLowerInvariant()]
+            if (-not $compatibleArchitectures) {
                 throw "Architecture '$fileArchitecture' in $($appInfoFile.Name) is not x64, x86 or arm64."
             }
             if (-not $PSBoundParameters.ContainsKey("Architecture")) {
-                $Architecture = $fileArchitecture.ToLowerInvariant()
+                $Architecture = $compatibleArchitectures[0]
             }
-            elseif ($Architecture -ne $fileArchitecture) {
-                throw "-Architecture $Architecture disagrees with Architecture '$fileArchitecture' in $($appInfoFile.Name)."
+            elseif ($Architecture -notin $compatibleArchitectures) {
+                throw "-Architecture $Architecture does not suit a package built for '$fileArchitecture' in $($appInfoFile.Name). Use $($compatibleArchitectures -join ' or ')."
             }
         }
     }
