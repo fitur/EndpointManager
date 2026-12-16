@@ -46,9 +46,9 @@
     'invalid' and nothing is posted. The apps therefore have to exist in the target first.
 
 .NOTES
-    Version:        1.5.0
+    Version:        1.5.1
     Creation Date:  2026-09-01
-    Last Updated:   2026-11-26
+    Last Updated:   2026-12-16
     Author:         Peter Olausson
     Contact:        fitur@duck.com
 
@@ -73,10 +73,19 @@
     Changed in THIS file's copy only: New-ClientAssertion carries a SuppressMessage for
     PSUseShouldProcessForStateChangingFunctions (1.2.0). Adding ShouldProcess instead would
     break the token request under -WhatIf. The export and win32 copies are untouched.
+    Get-ClientCertificate reads -CertificatePath with -LiteralPath (1.5.1), as the export
+    and win32 copies already did.
 
     This writes to a customer tenant. Run it with -WhatIf first, every time.
 
     CHANGELOG
+
+        1.5.1 - 2026-12-16
+            -CertificatePath is read with Test-Path / Resolve-Path -LiteralPath instead of
+            -Path. -Path treats '[', ']', '*' and '?' as wildcards, so a certificate file or
+            folder with brackets in its name, such as 'certs [prod]/app.pfx', was reported as
+            missing. '~' is still expanded. Only Get-ClientCertificate is changed; nothing
+            else in a run or in the report differs.
 
         1.5.0 - 2026-11-26
             App-Configuration-Managed-Devices (deviceAppManagement/mobileAppConfigurations) is
@@ -684,10 +693,10 @@ function Get-ClientCertificate {
     }
 
     if ($Path) {
-        if (-not (Test-Path -Path $Path -PathType Leaf)) {
+        if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
             throw "Certificate file '$Path' does not exist or is not a file."
         }
-        $bytes = [System.IO.File]::ReadAllBytes((Resolve-Path -Path $Path).Path)
+        $bytes = [System.IO.File]::ReadAllBytes((Resolve-Path -LiteralPath $Path).Path)
         $flags = [System.Security.Cryptography.X509Certificates.X509KeyStorageFlags]
         try {
             $certificate = [System.Security.Cryptography.X509Certificates.X509Certificate2]::new(
@@ -2105,7 +2114,7 @@ finally {
         runTimestampLocal  = $runLocal.ToString('yyyy-MM-ddTHH:mm:ss')
         utcOffset          = [System.TimeZoneInfo]::Local.GetUtcOffset($runLocal).ToString()
         timeZone           = $reportTimeZone
-        scriptVersion      = '1.5.0'
+        scriptVersion      = '1.5.1'
         whatIf             = [bool]$WhatIfPreference
         targetTenantId     = $tokenTenantId
         targetCustomerName = $script:TargetCustomerName

@@ -89,13 +89,20 @@
     another copy over these. Change the copy you are working on and record it in the
     changelog below.
 
-    Version:        2.1.1
+    Version:        2.1.2
     Creation Date:  2026-07-31
-    Last Updated:   2026-09-16
+    Last Updated:   2026-12-16
     Author:         Peter Olausson
     Contact:        fitur@duck.com
 
     CHANGELOG
+
+        2.1.2 - 2026-12-16
+            -CertificatePath is read with Test-Path / Resolve-Path -LiteralPath instead of
+            -Path, the same fix 2.1.1 made for -CsvPath. -Path treats '[', ']', '*' and '?'
+            as wildcards, so a certificate file or folder with brackets in its name was
+            reported as missing. '~' is still expanded. Changed in this file's copy of
+            Get-ClientCertificate only.
 
         2.1.1 - 2026-09-16
             Fixed against a live failure: -CsvPath and -OutputDirectory with a tilde
@@ -745,10 +752,10 @@ function Get-ClientCertificate {
     }
 
     if ($Path) {
-        if (-not (Test-Path -Path $Path -PathType Leaf)) {
+        if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
             throw "Certificate file '$Path' does not exist or is not a file."
         }
-        $bytes = [System.IO.File]::ReadAllBytes((Resolve-Path -Path $Path).Path)
+        $bytes = [System.IO.File]::ReadAllBytes((Resolve-Path -LiteralPath $Path).Path)
         $flags = [System.Security.Cryptography.X509Certificates.X509KeyStorageFlags]
 
         # EphemeralKeySet keeps the private key out of any on-disk keystore, but it is not
@@ -1837,7 +1844,7 @@ finally {
         runTimestampLocal  = $runLocal.ToString('yyyy-MM-ddTHH:mm:ss')
         utcOffset          = [System.TimeZoneInfo]::Local.GetUtcOffset($runLocal).ToString()
         timeZone           = [System.TimeZoneInfo]::Local.Id
-        scriptVersion      = '2.1.1'
+        scriptVersion      = '2.1.2'
         whatIf             = [bool]$WhatIfPreference
         targetTenantId     = $tokenTenantId
         targetTenantName   = $tenantLabel
