@@ -100,8 +100,17 @@ Policies (approval, hotpatch) · App Protection (iOS,
 Android) · App Configuration (Managed Apps, Managed Devices) · Assignment Filters ·
 Conditional Access (opt-in) · **Applications** (`mobileApps` — Win32, Store, LOB, web link)
 
+Remediation Scripts include the **managed installer** policies from Endpoint security > App
+Control for Business. Graph keeps them in the same collection, `deviceHealthScripts`, but
+leaves them out of the list unless it is filtered on
+`deviceHealthScriptType eq 'managedInstallerScript'`, so the area reads that filter as one
+more list call and merges the result in by id (export 1.19.0 and later). In the CSV their
+`PolicyType` is `managedInstallerScript`. They carry no script body — Intune supplies it — so
+no `.ps1` is written for them; their one setting is `detectionScriptParameters` (`Enabled`).
+
 Adding an area is one line in `$policyDefinitions` — the pipeline is data-driven and needs
-no new code per type.
+no new code per type. `-ExtraFilter` on `New-PolicyDefinition` adds a filtered read like the
+one above; `-ExtraQuery` cannot, because it goes inside `$expand=`.
 
 Not covered: custom compliance scripts, Intune RBAC roles, terms and conditions,
 notification templates, imported ADMX files, reusable policy settings, and Endpoint
@@ -373,7 +382,7 @@ packing failure keeps the folders and warns, and never fails the export. The loo
 
 For the three script areas the archive also holds the script body as a standalone `.ps1` or
 `.sh` next to the sidecar — same base name, and remediations split into `_detect` and
-`_remediate`. The body also goes into the sidecar itself, so `ConfigurationHash` moves when a
+`_remediate`. A managed installer policy has neither body and gets no script file. The body also goes into the sidecar itself, so `ConfigurationHash` moves when a
 script changes; the text is stored exactly as Graph returns it, BOM and line endings
 included. `-SkipDetailedSettings` skips it, and the manifest reports `scriptFilesWritten`.
 
@@ -654,6 +663,11 @@ before running it against one you care about, and start with `-TestPermissionOnl
 
 ## Known limitations
 
+- **Managed installer policies appear as added once.** Exports before 1.19.0 never read
+  them. The first comparison after upgrading lists each one as added on the Remediation
+  Scripts page; nobody created them overnight. If their filtered read fails, the whole
+  Remediation Script area is skipped for that run, so the comparison reports removals there
+  as uncertain instead of reporting them as removed.
 - **Applications need a fresh baseline.** The `Application` area and the `AssignmentIntent`
   column were added in export 1.7.0. The first comparison after upgrading reports every
   application as added — set a new baseline deliberately rather than reading that as someone

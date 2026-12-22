@@ -59,8 +59,9 @@
                                                   ADMX, compliance policies, Endpoint Security intents,
                                                   Windows update profiles and quality update
                                                   policies (approval rules, hotpatch)
-        DeviceManagementScripts.Read.All        - Remediation scripts (deviceHealthScripts),
-                                                  PowerShell platform scripts, macOS shell scripts.
+        DeviceManagementScripts.Read.All        - Remediation scripts and managed installer policies
+                                                  (deviceHealthScripts), PowerShell platform scripts,
+                                                  macOS shell scripts.
                                                   Enforced separately from Configuration.Read.All -
                                                   those areas return 403 without it.
         DeviceManagementApps.Read.All           - App protection / app configuration policies
@@ -103,13 +104,39 @@
     a Keychain to prompt against. A PFX is itself a credential, unlike a thumbprint, and does
     not belong in a synchronised folder (OneDrive, Dropbox) or in version control.
 
-    Version:        1.18.0
+    Version:        1.19.0
     Creation Date:  2026-07-30
-    Last Updated:   2026-12-08
+    Last Updated:   2026-12-22
     Author:         Peter Olausson
     Contact:        fitur@duck.com
 
     CHANGELOG
+
+        1.19.0 - 2026-12-22
+            Managed installer policies (Endpoint security > App Control for Business > Managed
+            installer) are exported. They are deviceHealthScripts with deviceHealthScriptType
+            'managedInstallerScript', and Graph leaves them out of GET deviceHealthScripts unless
+            the request filters on that type, so no earlier version ever saw them. The Remediation
+            Script area now makes one more list call with
+            $filter=deviceHealthScriptType eq 'managedInstallerScript' and merges the result in by
+            id, so an object is never exported twice. Same permission,
+            DeviceManagementScripts.Read.All.
+
+            New-PolicyDefinition takes -ExtraFilter for this. -ExtraQuery could not be used: it is
+            appended inside $expand= and cannot carry a $filter. A filtered read that rejects
+            $expand=assignments is retried flat with the assignments read per object, like the
+            list fallback. Any other failure of it skips the whole area rather than exporting it
+            without them, which the next comparison would have reported as their removal.
+
+            Both script bodies are null for this type. No entity GET is made for it and no .ps1 is
+            written, so nothing warns and the record is not degraded. detectionScriptParameters
+            (Enabled) is kept as the list returns it. PolicyType is 'managedInstallerScript' rather
+            than the shared odata type 'deviceHealthScript'; the platform stays Windows.
+
+            CHANGED OUTPUT (once): new CSV rows in the Remediation Script area, and the first
+            comparison after upgrading lists each managed installer policy as added on the
+            Remediation Scripts page. The area itself is not new, so the change set stays reliable
+            and no comparabilityNotes entry is written. No ConfigurationHash moves.
 
         1.18.0 - 2026-12-08
             -OutputDirectory accepts '~' and relative paths. '~/Downloads' used to fail (or
@@ -1982,7 +2009,11 @@ function New-PolicyDefinition {
         [string]$DetailKey = '',
         # Script-body properties that only the entity GET returns, base64-encoded. Empty for
         # every area except the three script areas - see Expand-ScriptContent.
-        [string[]]$ScriptContentProperties = @()
+        [string[]]$ScriptContentProperties = @(),
+        # OData $filter expressions, each read as one more list call and merged into the area by
+        # id. For collections where Graph leaves objects out of the unfiltered list. Not
+        # ExtraQuery: that one is appended inside $expand= and cannot carry a $filter.
+        [string[]]$ExtraFilter = @()
     )
     return [pscustomobject]@{
         Area                    = $Area
@@ -1995,6 +2026,7 @@ function New-PolicyDefinition {
         DetailResourceFormat    = $DetailResourceFormat
         DetailKey               = $DetailKey
         ScriptContentProperties = $ScriptContentProperties
+        ExtraFilter             = $ExtraFilter
         FetchAssignmentsPerItem = $false
     }
 }
@@ -3167,8 +3199,12 @@ $policyDefinitions = @(
     New-PolicyDefinition -Area 'Compliance Policy' -Resource 'deviceManagement/deviceCompliancePolicies' -RequiredRole $roleConfig `
         -ExtraQuery 'scheduledActionsForRule($expand=scheduledActionConfigurations)'
 
+    # Managed installer policies (App Control for Business) are deviceHealthScripts too, but
+    # Graph leaves them out of the list unless they are asked for by type. They are read here,
+    # in the same area, so the record key and the comparison page are those of a remediation.
     New-PolicyDefinition -Area 'Remediation Script' -Resource 'deviceManagement/deviceHealthScripts' -RequiredRole $roleScripts `
-        -ScriptContentProperties @('detectionScriptContent', 'remediationScriptContent')
+        -ScriptContentProperties @('detectionScriptContent', 'remediationScriptContent') `
+        -ExtraFilter @("deviceHealthScriptType eq 'managedInstallerScript'")
     New-PolicyDefinition -Area 'Platform Script (Windows)' -Resource 'deviceManagement/deviceManagementScripts' -RequiredRole $roleScripts `
         -ScriptContentProperties @('scriptContent')
     New-PolicyDefinition -Area 'Shell Script (macOS)' -Resource 'deviceManagement/deviceShellScripts' -RequiredRole $roleScripts `
@@ -3453,6 +3489,77 @@ foreach ($definition in $policyDefinitions) {
         }
     }
 
+    # Objects the unfiltered list leaves out - see -ExtraFilter. Each filter is read with the
+    # same $expand as the list, merged in by id so nothing is exported twice should Graph ever
+    # start listing them. A filtered read that rejects the $expand (400/501) is retried flat
+    # and the assignments of what it returns are read per object, like the fallback above.
+    # Any other failure skips the whole area: exported without them, the area would show each
+    # of them as removed in the next comparison, whereas a skipped area reports removals as
+    # uncertain.
+    $perItemAssignmentIds = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    if (@($definition.ExtraFilter).Count -gt 0) {
+        $mergedItems = [System.Collections.Generic.List[object]]::new()
+        $knownIds = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+        foreach ($listedItem in $items) {
+            $mergedItems.Add($listedItem)
+            [void]$knownIds.Add([string](Get-ObjectProperty -InputObject $listedItem -Name 'id'))
+        }
+
+        $extraFilterFailure = ''
+        foreach ($extraFilter in $definition.ExtraFilter) {
+            $filterQuery = '$filter=' + [uri]::EscapeDataString($extraFilter)
+            $flatFilterUri = '{0}?{1}' -f $baseUri, $filterQuery
+            # After the fallback above the list is read flat, and so is the filter.
+            $readFlat = $definition.FetchAssignmentsPerItem -or $expandParts.Count -eq 0
+            $filteredAssignmentsPerItem = $definition.FetchAssignmentsPerItem
+            $filteredItems = $null
+            try {
+                $filteredItems = Get-GraphCollection -Uri ($readFlat ? $flatFilterUri : ('{0}&{1}' -f $listUri, $filterQuery))
+            }
+            catch [GraphAuthenticationException] {
+                throw
+            }
+            catch [System.Exception] {
+                $filterResponse = $PSItem.Exception.PSObject.Properties['Response']
+                $filterStatus = ($null -ne $filterResponse -and $null -ne $filterResponse.Value) ? [int]$filterResponse.Value.StatusCode : 0
+                if ($readFlat -or $filterStatus -notin @(400, 501)) {
+                    $extraFilterFailure = '{0}: {1}' -f $extraFilter, $PSItem.Exception.Message
+                    break
+                }
+                Write-Warning ('{0}: filtered query failed ({1}). Retrying it without $expand.' -f $definition.Area, $PSItem.Exception.Message)
+                try {
+                    $filteredItems = Get-GraphCollection -Uri $flatFilterUri
+                    $filteredAssignmentsPerItem = $definition.ExpandAssignments
+                }
+                catch [GraphAuthenticationException] {
+                    throw
+                }
+                catch [System.Exception] {
+                    $extraFilterFailure = '{0}: {1}' -f $extraFilter, $PSItem.Exception.Message
+                    break
+                }
+            }
+
+            $filteredAdded = 0
+            foreach ($filteredItem in $filteredItems) {
+                $filteredId = [string](Get-ObjectProperty -InputObject $filteredItem -Name 'id')
+                if (-not [string]::IsNullOrWhiteSpace($filteredId) -and -not $knownIds.Add($filteredId)) { continue }
+                $mergedItems.Add($filteredItem)
+                if ($filteredAssignmentsPerItem) { [void]$perItemAssignmentIds.Add($filteredId) }
+                $filteredAdded++
+            }
+            Write-Verbose ('{0}: {1} more object(s) with $filter={2}' -f $definition.Area, $filteredAdded, $extraFilter)
+        }
+
+        if ($extraFilterFailure) {
+            $extraFilterReason = 'filtered read failed - {0}' -f $extraFilterFailure
+            Write-Warning ('{0}: skipped - {1}' -f $definition.Area, $extraFilterReason)
+            $areaResults.Add((New-AreaResult -Definition $definition -Status 'skipped' -Reason $extraFilterReason))
+            continue
+        }
+        $items = $mergedItems
+    }
+
     # Doubles as the filter-name cache source - see the ordering note on $policyDefinitions.
     if ($definition.Resource -eq 'deviceManagement/assignmentFilters') {
         $script:FilterAreaRead = $true
@@ -3473,7 +3580,8 @@ foreach ($definition in $policyDefinitions) {
         $assignments = Get-ObjectProperty -InputObject $item -Name 'assignments'
 
         $assignmentReadFailed = $false
-        if ($definition.FetchAssignmentsPerItem -and -not [string]::IsNullOrWhiteSpace($id)) {
+        if (($definition.FetchAssignmentsPerItem -or $perItemAssignmentIds.Contains($id)) -and
+            -not [string]::IsNullOrWhiteSpace($id)) {
             try {
                 $assignments = Get-GraphCollection -Uri ('{0}/{1}/assignments' -f $baseUri, $id)
             }
@@ -3555,10 +3663,17 @@ foreach ($definition in $policyDefinitions) {
             }
         }
 
+        # A managed installer policy has no script of its own: Intune supplies it, and both
+        # content properties are null. Its one setting, detectionScriptParameters (Enabled), is a
+        # plain property that comes with the list. The entity GET below would add nothing, so it
+        # is not made, and no .ps1 is written for it.
+        $isManagedInstaller = $definition.Resource -eq 'deviceManagement/deviceHealthScripts' -and
+            [string](Get-ObjectProperty -InputObject $item -Name 'deviceHealthScriptType') -eq 'managedInstallerScript'
+
         # Script bodies, one extra GET per script object. Same lever as the detail settings:
         # -SkipDetailedSettings means "skip the per-object fetches".
         if (-not $SkipDetailedSettings -and @($definition.ScriptContentProperties).Count -gt 0 -and
-            -not [string]::IsNullOrWhiteSpace($id)) {
+            -not $isManagedInstaller -and -not [string]::IsNullOrWhiteSpace($id)) {
             try {
                 $scriptExtension = if ($definition.Resource -eq 'deviceManagement/deviceShellScripts') { '.sh' } else { '.ps1' }
                 $scriptFilesWritten += Expand-ScriptContent -Configuration $configuration `
@@ -3596,6 +3711,9 @@ foreach ($definition in $policyDefinitions) {
         }
         elseif (-not [string]::IsNullOrWhiteSpace($templateName)) { $templateName }
         else { $definition.Area }
+        # Same odata type as a remediation; the script type is what tells the two apart in the
+        # CSV and the change set. Matches no platform pattern, so the area's Windows still applies.
+        if ($isManagedInstaller) { $policyType = 'managedInstallerScript' }
 
         # Built before the hashtable literal - a bare -f with a comma inside @{} is a parser error.
         $recordKey = '{0}|{1}' -f $definition.Area, $id

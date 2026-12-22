@@ -304,6 +304,24 @@ each file before it is posted:
 Duplicates are handled by reading the existing display names once per area. A file whose name
 matches something already in the target tenant is skipped and reported.
 
+### Managed installer policies
+
+A managed installer policy (Endpoint security > App Control for Business > Managed installer)
+is a `deviceHealthScript` with `deviceHealthScriptType: managedInstallerScript`, and the export
+writes it into `Remediation-Script` (export 1.19.0 and later). It has no script content — Intune
+supplies the script — and its one setting is `detectionScriptParameters` (`Enabled`).
+
+- **Accepted without script content.** `detectionScriptContent` and `remediationScriptContent`
+  may be null or absent for this type; a regular remediation still needs both.
+- **Seen by the duplicate check.** Graph leaves these out of `GET deviceHealthScripts` unless it
+  is filtered on `deviceHealthScriptType eq 'managedInstallerScript'`, so the area's names are
+  read once more with that filter. One that already exists in the target is `duplicate`.
+- **Not created.** Whether Graph accepts a `POST` of one is not documented — the Create
+  deviceHealthScript page lists the enum value, but it is generated from the schema and has no
+  example of it — and has not been tested. Rather than guess, the file gets an `unsupported`
+  row, in a `-WhatIf` run and a real run alike, whose `detail` names the portal path. Create it
+  there.
+
 ### App configuration for managed devices
 
 An app configuration policy for managed devices (iOS/iPadOS, Android Enterprise) names its apps
@@ -431,7 +449,7 @@ folder is not writable) the run stops with nothing created.
 | `whatif` | Would have been created; `sha256` is the hash of the file that was planned |
 | `declined` | A real run where the answer to a per-object `-Confirm` prompt was No; nothing was posted |
 | `not-in-plan` | A real run skipped it: the plan did not list it as `whatif`, or the file has changed since |
-| `unsupported` | The area cannot be created from a single POST |
+| `unsupported` | The area cannot be created from a single POST; or, with a file named, the object is a managed installer policy, which the script does not create |
 | `unknown-area` | Folder name does not match a known export area |
 | `blocked` | 403 — the token lacks the scope. On the area's name check the row has no file; on a POST it names the file that was refused |
 | `not-attempted` | A file left in an area after a 403 on a POST stopped it; nothing was sent for it |
@@ -477,6 +495,11 @@ to be forked to unpack an Intune-internal blob.
   | `Endpoint-Security-Intent` | Bound to a template ID that is not portable between tenants |
   | `Enrollment-Configuration` | Largely tenant singletons that can be edited but not created |
   | `Application` | Needs content upload, not a JSON body. Still read as a lookup for `App-Configuration-Managed-Devices` |
+
+- **Managed installer policies are not created.** A file in `Remediation-Script` with
+  `deviceHealthScriptType: managedInstallerScript` is reported as `unsupported`, because
+  creating one through Graph is neither documented nor tested. Create it in the portal. See
+  [Managed installer policies](#managed-installer-policies).
 
 - **App configuration for managed devices needs its apps in the target tenant first.** Until
   1.5.0 the area was not imported at all. Now its app ids are mapped, and a file whose apps
