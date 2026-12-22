@@ -38,6 +38,12 @@
       Enrollment-Configuration            largely tenant singletons that cannot be created
       Application                         needs content upload, not a JSON body
 
+    Managed installer policies (App Control for Business) are exported into Remediation-Script
+    as deviceHealthScripts of type managedInstallerScript, with no script content. They pass
+    the checks without it and are seen by the duplicate check, but are NOT created: whether
+    Graph accepts a POST of one is neither documented nor tested. Each such file is reported as
+    'unsupported' with the portal path to create it instead.
+
     App-Configuration-Managed-Devices names its apps by the SOURCE tenant's app ids. They are
     translated to the target tenant's ids before the POST: each source app is looked up in the
     source folder's Application area and matched in the target by @odata.type plus
@@ -46,9 +52,9 @@
     'invalid' and nothing is posted. The apps therefore have to exist in the target first.
 
 .NOTES
-    Version:        1.5.1
+    Version:        1.6.0
     Creation Date:  2026-09-01
-    Last Updated:   2026-12-16
+    Last Updated:   2026-12-22
     Author:         Peter Olausson
     Contact:        fitur@duck.com
 
@@ -79,6 +85,29 @@
     This writes to a customer tenant. Run it with -WhatIf first, every time.
 
     CHANGELOG
+
+        1.6.0 - 2026-12-22
+            Managed installer policies (deviceHealthScriptType 'managedInstallerScript'), which
+            the export writes into Remediation-Script from its 1.19.0 on, are recognised.
+
+            Their sidecar has no detectionScriptContent or remediationScriptContent - null, or
+            absent in a hand-trimmed file - and is no longer 'invalid' for that. The rest of
+            Require (displayName) still applies; regular remediations still need both bodies.
+
+            The duplicate check reads deviceHealthScripts a second time with
+            $filter=deviceHealthScriptType eq 'managedInstallerScript', because Graph leaves
+            these out of the unfiltered list. A managed installer policy that already exists in
+            the target is now 'duplicate', and so is any other file with its name. A failure of
+            that read fails the area's name check like a failure of the first one: nothing in
+            Remediation-Script is posted.
+
+            They are NOT created. Whether Graph accepts a POST of one could not be verified: the
+            Create deviceHealthScript page lists the enum value but is generated from the schema
+            and has no example of it, and Intune documents creating the policy only in the admin
+            center. Each such file gets an 'unsupported' row, in -WhatIf and in a real run, with
+            the portal path in detail. It is never 'whatif', so a plan never lists it. Additive:
+            no new parameter or status, the report's schemaVersion stays 2; 'unsupported' can now
+            name a file, where until now it only named an area.
 
         1.5.1 - 2026-12-16
             -CertificatePath is read with Test-Path / Resolve-Path -LiteralPath instead of
@@ -1084,6 +1113,22 @@ function Test-SecretPlaceholder {
     return $false
 }
 
+function Test-ManagedInstaller {
+    # A managed installer policy (Endpoint security > App Control for Business > Managed
+    # installer) is a deviceHealthScript whose deviceHealthScriptType is managedInstallerScript.
+    # Intune supplies its script, so the export leaves detectionScriptContent and
+    # remediationScriptContent null; its one setting is detectionScriptParameters (Enabled).
+    [CmdletBinding()]
+    [OutputType([bool])]
+    param(
+        [Parameter(Mandatory)][hashtable]$Body,
+        [Parameter(Mandatory)][hashtable]$Definition
+    )
+    return ($Definition.Resource -eq 'deviceManagement/deviceHealthScripts' -and
+        $Body.ContainsKey('deviceHealthScriptType') -and
+        [string]$Body['deviceHealthScriptType'] -eq 'managedInstallerScript')
+}
+
 function Test-CreationBody {
     [CmdletBinding()]
     [OutputType([string])]
@@ -1092,7 +1137,14 @@ function Test-CreationBody {
         [Parameter(Mandatory)][hashtable]$Definition
     )
 
-    foreach ($property in $Definition.Require) {
+    # A managed installer policy has no script content to require; null or absent, both are
+    # what the export writes for it. Everything else in Require still applies.
+    $required = @($Definition.Require)
+    if (Test-ManagedInstaller -Body $Body -Definition $Definition) {
+        $required = @($required | Where-Object { $PSItem -notin @('detectionScriptContent', 'remediationScriptContent') })
+    }
+
+    foreach ($property in $required) {
         if (-not $Body.ContainsKey($property)) { return ('missing required property "{0}"' -f $property) }
         $value = $Body[$property]
         if ($null -eq $value) { return ('required property "{0}" is null' -f $property) }
@@ -1235,31 +1287,38 @@ function Get-ExistingName {
     [OutputType([System.Collections.Generic.HashSet[string]])]
     param(
         [Parameter(Mandatory)][string]$Resource,
-        [Parameter(Mandatory)][string]$NameProperty
+        [Parameter(Mandatory)][string]$NameProperty,
+        # OData $filter expressions, each read as one more list, for objects that Graph leaves
+        # out of the unfiltered one - see ExtraFilter on Remediation-Script. A failure in any of
+        # the reads fails the whole name check, like a failure in the first.
+        [string[]]$ExtraFilter = @()
     )
 
     $names = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
-    $uri = 'https://graph.microsoft.com/beta/{0}?$select=id,{1}' -f $Resource, $NameProperty
+    $listUri = 'https://graph.microsoft.com/beta/{0}?$select=id,{1}' -f $Resource, $NameProperty
+    $firstPages = @($listUri) + @($ExtraFilter | ForEach-Object { '{0}&$filter={1}' -f $listUri, [uri]::EscapeDataString($PSItem) })
 
-    while (-not [string]::IsNullOrWhiteSpace($uri)) {
-        $page = Invoke-GraphRequest -Uri $uri
+    foreach ($uri in $firstPages) {
+        while (-not [string]::IsNullOrWhiteSpace($uri)) {
+            $page = Invoke-GraphRequest -Uri $uri
 
-        # Probe the property itself rather than going through Get-ObjectProperty: an empty
-        # 'value' array is unrolled to $null on the way out of that function, which would
-        # make an empty area look like a single object and put the raw Graph envelope into
-        # the name set. The inner null check covers a literal "value": null, where @($null)
-        # would otherwise add one null element.
-        $valueProperty = $page.PSObject.Properties['value']
-        if ($null -ne $valueProperty -and $null -ne $valueProperty.Value) {
-            foreach ($item in @($valueProperty.Value)) {
-                # A name is always a scalar string, so the unrolling caveat above does not apply.
-                $name = [string](Get-ObjectProperty -InputObject $item -Name $NameProperty)
-                if (-not [string]::IsNullOrWhiteSpace($name)) {
-                    [void]$names.Add((Get-NameKey -Name $name))
+            # Probe the property itself rather than going through Get-ObjectProperty: an empty
+            # 'value' array is unrolled to $null on the way out of that function, which would
+            # make an empty area look like a single object and put the raw Graph envelope into
+            # the name set. The inner null check covers a literal "value": null, where @($null)
+            # would otherwise add one null element.
+            $valueProperty = $page.PSObject.Properties['value']
+            if ($null -ne $valueProperty -and $null -ne $valueProperty.Value) {
+                foreach ($item in @($valueProperty.Value)) {
+                    # A name is always a scalar string, so the unrolling caveat above does not apply.
+                    $name = [string](Get-ObjectProperty -InputObject $item -Name $NameProperty)
+                    if (-not [string]::IsNullOrWhiteSpace($name)) {
+                        [void]$names.Add((Get-NameKey -Name $name))
+                    }
                 }
             }
+            $uri = [string](Get-ObjectProperty -InputObject $page -Name '@odata.nextLink')
         }
-        $uri = [string](Get-ObjectProperty -InputObject $page -Name '@odata.nextLink')
     }
 
     # Comma guard: PowerShell enumerates a collection on the way out of a function, so a
@@ -1507,12 +1566,17 @@ $script:AreaMap = [ordered]@{
         Remove = @()
         Require = @('displayName', '@odata.type')
     }
+    # Managed installer policies are deviceHealthScripts too, and Graph leaves them out of the
+    # list unless it is filtered on their type. ExtraFilter adds that read to the duplicate
+    # check, so one that already exists in the target is reported as a duplicate. They are not
+    # created - see $script:ManagedInstallerNotCreated - and need no script content.
     'Remediation-Script' = @{
         Resource = 'deviceManagement/deviceHealthScripts'
         NameProperty = 'displayName'
         RequiredScope = 'DeviceManagementScripts.ReadWrite.All'
         Remove = @('isGlobalScript', 'highestAvailableVersion')
         Require = @('displayName', 'detectionScriptContent', 'remediationScriptContent')
+        ExtraFilter = @("deviceHealthScriptType eq 'managedInstallerScript'")
     }
     'Platform-Script-Windows' = @{
         Resource = 'deviceManagement/deviceManagementScripts'
@@ -1611,6 +1675,15 @@ $script:UnsupportedAreas = [ordered]@{
     'Enrollment-Configuration'           = 'largely tenant singletons that cannot be created, only edited'
     'Application'                        = 'needs content upload, not a JSON body'
 }
+
+# A managed installer policy sits in Remediation-Script, an importable area, but is not
+# created. Whether Graph accepts a POST of one is not documented: the Create deviceHealthScript
+# page lists managedInstallerScript among the values of deviceHealthScriptType, but that table is
+# generated from the schema - it lists id and createdDateTime as required as well - and the page
+# shows no example of the type. Intune's own documentation creates the policy only in the admin
+# center. Not verified against a tenant either, so the script does not guess: the file gets an
+# 'unsupported' row with this text, in a -WhatIf run and a real run alike.
+$script:ManagedInstallerNotCreated = 'a managed installer policy is not created by this script - Graph does not document creating one and it has not been tested; create it in the portal: Endpoint security > App Control for Business > Managed installer > Create'
 
 # Properties the service owns on every resource type.
 # The two '@odata.context' entries are redundant since ConvertTo-AnnotationFreeObject took
@@ -1863,7 +1936,8 @@ try {
 
         Write-Verbose ('{0}: {1} file(s) -> {2}' -f $areaName, $files.Count, $definition.Resource)
         try {
-            $existing = Get-ExistingName -Resource $definition.Resource -NameProperty $definition.NameProperty
+            $extraFilter = $definition.ContainsKey('ExtraFilter') ? @($definition.ExtraFilter) : @()
+            $existing = Get-ExistingName -Resource $definition.Resource -NameProperty $definition.NameProperty -ExtraFilter $extraFilter
         }
         catch [GraphAuthenticationException] {
             # Global: the token itself is not accepted. Nothing else will work either, so the
@@ -1962,6 +2036,15 @@ try {
                 if ($existing.Contains($nameKey)) {
                     Write-Verbose ('{0}: "{1}" already exists in the tenant, skipping.' -f $areaName, $displayName)
                     Add-Result -AreaName $areaName -File $file.Name -Name $displayName -Status 'duplicate' -Detail 'a policy with this name already exists' -Sha256 $fileHash
+                    continue
+                }
+
+                # After the duplicate check, so one that already exists in the target says so, and
+                # before the plan check, so a real run reports it the way its -WhatIf run did.
+                if (Test-ManagedInstaller -Body $body -Definition $definition) {
+                    Write-Warning ('{0}: skipped - {1}.' -f $file.Name, $script:ManagedInstallerNotCreated)
+                    Add-Result -AreaName $areaName -File $file.Name -Name $displayName -Status 'unsupported' `
+                        -Detail $script:ManagedInstallerNotCreated -Sha256 $fileHash
                     continue
                 }
 
@@ -2114,7 +2197,7 @@ finally {
         runTimestampLocal  = $runLocal.ToString('yyyy-MM-ddTHH:mm:ss')
         utcOffset          = [System.TimeZoneInfo]::Local.GetUtcOffset($runLocal).ToString()
         timeZone           = $reportTimeZone
-        scriptVersion      = '1.5.1'
+        scriptVersion      = '1.6.0'
         whatIf             = [bool]$WhatIfPreference
         targetTenantId     = $tokenTenantId
         targetCustomerName = $script:TargetCustomerName
