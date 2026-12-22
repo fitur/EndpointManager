@@ -52,7 +52,7 @@
     'invalid' and nothing is posted. The apps therefore have to exist in the target first.
 
 .NOTES
-    Version:        1.6.0
+    Version:        1.6.1
     Creation Date:  2026-09-01
     Last Updated:   2026-12-22
     Author:         Peter Olausson
@@ -85,6 +85,11 @@
     This writes to a customer tenant. Run it with -WhatIf first, every time.
 
     CHANGELOG
+
+        1.6.1 - 2026-12-22
+            Script bodies (detectionScriptContent, remediationScriptContent, scriptContent) are
+            base64 encoded before the POST. The export writes them as decoded text and Graph
+            expects Binary. A value that already is base64 is sent as it is.
 
         1.6.0 - 2026-12-22
             Managed installer policies (deviceHealthScriptType 'managedInstallerScript'), which
@@ -989,6 +994,18 @@ function ConvertTo-AnnotationFreeObject {
     return $InputObject
 }
 
+function ConvertTo-ScriptBinary {
+    # Base64 has no whitespace and a length divisible by four; a script practically never
+    # looks like that, so such a value is taken to be encoded already.
+    [CmdletBinding()]
+    [OutputType([string])]
+    param([Parameter(Mandatory)][AllowEmptyString()][string]$Text)
+
+    if ([string]::IsNullOrWhiteSpace($Text)) { return $Text }
+    if ($Text.Length % 4 -eq 0 -and $Text -cmatch '^[A-Za-z0-9+/]+={0,2}$') { return $Text }
+    return [System.Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($Text))
+}
+
 function ConvertTo-CreationBody {
     <#
         Turns a sidecar into something Graph will accept: drops the OData annotations that
@@ -1013,6 +1030,17 @@ function ConvertTo-CreationBody {
     foreach ($key in $Sidecar.Keys) {
         if ($key -in $drop) { continue }
         $body[$key] = $Sidecar[$key]
+    }
+
+    # The export writes script bodies as decoded text (Expand-ScriptContent); Graph takes them
+    # as Binary, so they are encoded back here. A BOM survives as U+FEFF and comes out as the
+    # same three bytes.
+    if ($Definition.Resource -in $script:ScriptResources) {
+        foreach ($property in 'detectionScriptContent', 'remediationScriptContent', 'scriptContent') {
+            if ($body.ContainsKey($property) -and $body[$property] -is [string]) {
+                $body[$property] = ConvertTo-ScriptBinary -Text $body[$property]
+            }
+        }
     }
 
     # Exports before v1.11.0 wrote 'settings' as [[{...}]] - the call site wrapped an
@@ -1535,6 +1563,13 @@ function Resolve-TargetedMobileApp {
 # that passes and a POST that 403s.
 # The three script areas moved from DeviceManagementConfiguration.* to
 # DeviceManagementScripts.ReadWrite.All on 2025-07-31; older documentation says otherwise.
+# Resources whose script bodies are Binary in Graph. See ConvertTo-ScriptBinary.
+$script:ScriptResources = @(
+    'deviceManagement/deviceHealthScripts'
+    'deviceManagement/deviceManagementScripts'
+    'deviceManagement/deviceShellScripts'
+)
+
 $script:AreaMap = [ordered]@{
     'Assignment-Filter' = @{
         Resource = 'deviceManagement/assignmentFilters'
@@ -2197,7 +2232,7 @@ finally {
         runTimestampLocal  = $runLocal.ToString('yyyy-MM-ddTHH:mm:ss')
         utcOffset          = [System.TimeZoneInfo]::Local.GetUtcOffset($runLocal).ToString()
         timeZone           = $reportTimeZone
-        scriptVersion      = '1.6.0'
+        scriptVersion      = '1.6.1'
         whatIf             = [bool]$WhatIfPreference
         targetTenantId     = $tokenTenantId
         targetCustomerName = $script:TargetCustomerName

@@ -518,11 +518,10 @@ to be forked to unpack an Intune-internal blob.
   - Stripping the template references would create the policy as a plain configuration profile
     instead of a baseline — a different object in a different part of the portal — so the
     script does not do it silently. The script warns before the POST when it sees one.
-- **The three script areas are not importable yet, and that is the export's gap.** The
-  collection GET returns an empty `scriptContent` / `detectionScriptContent`, and those areas
-  have no `DetailResourceFormat` in the export's `$policyDefinitions`, so nothing ever fetches
-  the bodies. The import rejects such files as `invalid`, which is the right behaviour — a
-  remediation script with no script in it is not worth creating. The fix belongs in the export.
+- **Script bodies are encoded on the way out.** The export writes `detectionScriptContent`,
+  `remediationScriptContent` and `scriptContent` as readable text; Graph expects base64, so the
+  import encodes them. Not yet verified against a tenant. A remediation needs both bodies, so a
+  detection-only one has to carry a remediation that does nothing.
 - **A compliance policy may get an injected `scheduledActionsForRule`.** Graph refuses to
   create one without at least one scheduled action. `scheduledActionsForRule` is a navigation
   property, so a plain collection GET omits it; the export asks for it with `$expand`, so a
