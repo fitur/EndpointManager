@@ -40,9 +40,8 @@
 
     Managed installer policies (App Control for Business) are exported into Remediation-Script
     as deviceHealthScripts of type managedInstallerScript, with no script content. They pass
-    the checks without it and are seen by the duplicate check, but are NOT created: whether
-    Graph accepts a POST of one is neither documented nor tested. Each such file is reported as
-    'unsupported' with the portal path to create it instead.
+    the checks without it, are seen by the duplicate check and are created like any other
+    file, without the script properties.
 
     App-Configuration-Managed-Devices names its apps by the SOURCE tenant's app ids. They are
     translated to the target tenant's ids before the POST: each source app is looked up in the
@@ -52,7 +51,7 @@
     'invalid' and nothing is posted. The apps therefore have to exist in the target first.
 
 .NOTES
-    Version:        1.6.0
+    Version:        1.7.0
     Creation Date:  2026-09-01
     Last Updated:   2026-12-22
     Author:         Peter Olausson
@@ -85,6 +84,17 @@
     This writes to a customer tenant. Run it with -WhatIf first, every time.
 
     CHANGELOG
+
+        1.7.0 - 2026-12-22
+            Managed installer policies are now created; 1.6.0 reported them as 'unsupported'.
+            A POST to deviceHealthScripts with deviceHealthScriptType 'managedInstallerScript'
+            and detectionScriptParameters returned 201 in a tenant on 2026-12-22. The null
+            script properties are left out of the body.
+
+        1.6.1 - 2026-12-22
+            Script bodies (detectionScriptContent, remediationScriptContent, scriptContent) are
+            base64 encoded before the POST. The export writes them as decoded text and Graph
+            expects Binary. A value that already is base64 is sent as it is.
 
         1.6.0 - 2026-12-22
             Managed installer policies (deviceHealthScriptType 'managedInstallerScript'), which
@@ -989,6 +999,18 @@ function ConvertTo-AnnotationFreeObject {
     return $InputObject
 }
 
+function ConvertTo-ScriptBinary {
+    # Base64 has no whitespace and a length divisible by four; a script practically never
+    # looks like that, so such a value is taken to be encoded already.
+    [CmdletBinding()]
+    [OutputType([string])]
+    param([Parameter(Mandatory)][AllowEmptyString()][string]$Text)
+
+    if ([string]::IsNullOrWhiteSpace($Text)) { return $Text }
+    if ($Text.Length % 4 -eq 0 -and $Text -cmatch '^[A-Za-z0-9+/]+={0,2}$') { return $Text }
+    return [System.Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($Text))
+}
+
 function ConvertTo-CreationBody {
     <#
         Turns a sidecar into something Graph will accept: drops the OData annotations that
@@ -1013,6 +1035,25 @@ function ConvertTo-CreationBody {
     foreach ($key in $Sidecar.Keys) {
         if ($key -in $drop) { continue }
         $body[$key] = $Sidecar[$key]
+    }
+
+    # The export writes script bodies as decoded text (Expand-ScriptContent); Graph takes them
+    # as Binary, so they are encoded back here. A BOM survives as U+FEFF and comes out as the
+    # same three bytes.
+    if ($Definition.Resource -in $script:ScriptResources) {
+        foreach ($property in 'detectionScriptContent', 'remediationScriptContent', 'scriptContent') {
+            if ($body.ContainsKey($property) -and $body[$property] -is [string]) {
+                $body[$property] = ConvertTo-ScriptBinary -Text $body[$property]
+            }
+        }
+    }
+
+    # Intune supplies the managed installer script, so the export's null script properties
+    # have nothing to say in the request body.
+    if (Test-ManagedInstaller -Body $body -Definition $Definition) {
+        foreach ($property in 'detectionScriptContent', 'remediationScriptContent') {
+            if ($null -eq $body[$property]) { $body.Remove($property) }
+        }
     }
 
     # Exports before v1.11.0 wrote 'settings' as [[{...}]] - the call site wrapped an
@@ -1535,6 +1576,13 @@ function Resolve-TargetedMobileApp {
 # that passes and a POST that 403s.
 # The three script areas moved from DeviceManagementConfiguration.* to
 # DeviceManagementScripts.ReadWrite.All on 2025-07-31; older documentation says otherwise.
+# Resources whose script bodies are Binary in Graph. See ConvertTo-ScriptBinary.
+$script:ScriptResources = @(
+    'deviceManagement/deviceHealthScripts'
+    'deviceManagement/deviceManagementScripts'
+    'deviceManagement/deviceShellScripts'
+)
+
 $script:AreaMap = [ordered]@{
     'Assignment-Filter' = @{
         Resource = 'deviceManagement/assignmentFilters'
@@ -1568,8 +1616,8 @@ $script:AreaMap = [ordered]@{
     }
     # Managed installer policies are deviceHealthScripts too, and Graph leaves them out of the
     # list unless it is filtered on their type. ExtraFilter adds that read to the duplicate
-    # check, so one that already exists in the target is reported as a duplicate. They are not
-    # created - see $script:ManagedInstallerNotCreated - and need no script content.
+    # check, so one that already exists in the target is reported as a duplicate. They need no
+    # script content.
     'Remediation-Script' = @{
         Resource = 'deviceManagement/deviceHealthScripts'
         NameProperty = 'displayName'
@@ -1675,15 +1723,6 @@ $script:UnsupportedAreas = [ordered]@{
     'Enrollment-Configuration'           = 'largely tenant singletons that cannot be created, only edited'
     'Application'                        = 'needs content upload, not a JSON body'
 }
-
-# A managed installer policy sits in Remediation-Script, an importable area, but is not
-# created. Whether Graph accepts a POST of one is not documented: the Create deviceHealthScript
-# page lists managedInstallerScript among the values of deviceHealthScriptType, but that table is
-# generated from the schema - it lists id and createdDateTime as required as well - and the page
-# shows no example of the type. Intune's own documentation creates the policy only in the admin
-# center. Not verified against a tenant either, so the script does not guess: the file gets an
-# 'unsupported' row with this text, in a -WhatIf run and a real run alike.
-$script:ManagedInstallerNotCreated = 'a managed installer policy is not created by this script - Graph does not document creating one and it has not been tested; create it in the portal: Endpoint security > App Control for Business > Managed installer > Create'
 
 # Properties the service owns on every resource type.
 # The two '@odata.context' entries are redundant since ConvertTo-AnnotationFreeObject took
@@ -2039,15 +2078,6 @@ try {
                     continue
                 }
 
-                # After the duplicate check, so one that already exists in the target says so, and
-                # before the plan check, so a real run reports it the way its -WhatIf run did.
-                if (Test-ManagedInstaller -Body $body -Definition $definition) {
-                    Write-Warning ('{0}: skipped - {1}.' -f $file.Name, $script:ManagedInstallerNotCreated)
-                    Add-Result -AreaName $areaName -File $file.Name -Name $displayName -Status 'unsupported' `
-                        -Detail $script:ManagedInstallerNotCreated -Sha256 $fileHash
-                    continue
-                }
-
                 # Bound to the plan: only a file the -WhatIf run listed as 'whatif', with the
                 # same content, is created. Anything else is reported and left alone, and the
                 # rest of the plan still runs.
@@ -2197,7 +2227,7 @@ finally {
         runTimestampLocal  = $runLocal.ToString('yyyy-MM-ddTHH:mm:ss')
         utcOffset          = [System.TimeZoneInfo]::Local.GetUtcOffset($runLocal).ToString()
         timeZone           = $reportTimeZone
-        scriptVersion      = '1.6.0'
+        scriptVersion      = '1.7.0'
         whatIf             = [bool]$WhatIfPreference
         targetTenantId     = $tokenTenantId
         targetCustomerName = $script:TargetCustomerName
